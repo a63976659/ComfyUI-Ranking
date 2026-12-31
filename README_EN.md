@@ -1,5 +1,7 @@
 # ComfyUI-Ranking
 
+[中文](README.md) | English
+
 > ComfyUI Community Picks — make creation worthwhile, make sharing rewarding
 
 A content community plugin deeply integrated into ComfyUI. It supports publishing tools, sharing workflows, recommending resources and posting tasks, building a value loop for the ComfyUI ecosystem.
