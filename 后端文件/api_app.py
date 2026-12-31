@@ -32,6 +32,15 @@ except ImportError:
     _proxy = importlib.util.module_from_spec(_proxy_spec)
     _proxy_spec.loader.exec_module(_proxy)
 
+try:
+    from . import control_request as _control_request
+except ImportError:
+    import importlib.util
+    _control_spec = importlib.util.spec_from_file_location(
+        'ranking_workflow_control_request', os.path.join(os.path.dirname(__file__), 'control_request.py'))
+    _control_request = importlib.util.module_from_spec(_control_spec)
+    _control_spec.loader.exec_module(_control_request)
+
 # 📦 三发行版兼容：folder_paths 仅存在于 ComfyUI 运行时，try 化防止脱离宿主时拖垮导入链
 try:
     import folder_paths
@@ -458,6 +467,7 @@ async def _download_app_core(app_id, download_url, account, force_download=False
 async def _read_workflow_parameters(request):
     """在宿主 JSON 解析前限制控制请求，未知长度同样逐块核查。"""
     limit = workflow_response.CONTROL_MAX_BYTES
+    _control_request.check_origin_content_type(request, ValueError)
     if request.content_length is not None and request.content_length > limit:
         raise ValueError("workflow control byte budget")
     loop = asyncio.get_running_loop()

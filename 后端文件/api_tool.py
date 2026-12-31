@@ -21,6 +21,7 @@ import ipaddress
 import hashlib
 import errno
 import sys
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 from pathlib import Path
 from aiohttp import web
@@ -450,7 +451,11 @@ def _resolve_install_target(item_url: str):
 
 
 class _InstallControlError(Exception):
-    def __init__(self, status=400, code='missing_params', message='无效的请求内容'):
+    def __init__(self, status=400, code=None, message=None):
+        if code is None:
+            code = 'invalid_content_type' if status == 415 else 'missing_params'
+        if message is None:
+            message = 'Unsupported Media Type' if status == 415 else '无效的请求内容'
         self.status, self.code, self.message = status, code, message
 
 
@@ -1278,7 +1283,7 @@ def _skill_preparation_target(value):
 
 async def _install_git_core(item_url, account, *, request=None, cancel_event=None, send_progress=None,
                             prepare_target=None, capacity_held=False):
-    """JSON/SSE共用校验、克隆、回退及发布；失败只清理本次暂存目录。"""
+    """JSON/SSE共用校验、克隆及发布；仅克隆用户确认的来源，失败只清理本次暂存目录。"""
     cancel_event = cancel_event if cancel_event is not None else threading.Event()
 
     async def progress(stage, percent, message):
@@ -1376,7 +1381,6 @@ async def _install_git_core(item_url, account, *, request=None, cancel_event=Non
         await progress("cleanup", 15, "准备安全暂存目录...")
         await _run_install_file_worker(prepare_staging, cancel_event, check_cancel)
         env = _prepare_git_env()
-        mirror = item_url.replace("https://kkgithub.com", "https://github.com")
 
         async def heartbeat(elapsed):
             percent = min(30 + int(elapsed / 1200 * 50), 79)
@@ -1388,26 +1392,16 @@ async def _install_git_core(item_url, account, *, request=None, cancel_event=Non
                 lambda: _check_git_install_resources(staging,cancel_event),cancel_event,check_cancel)
 
         await resource_check()
-        await progress("git_mirror", 25, "尝试镜像源克隆...")
         await progress("git_cloning", 50, "正在克隆仓库（浅克隆模式）...")
-        rc, _, _ = await _run_git_clone(mirror, staging, env, check_cancel=check_cancel,
+        rc, _, _ = await _run_git_clone(item_url, staging, env, check_cancel=check_cancel,
                                       heartbeat=heartbeat,resource_check=resource_check,lease_fd=staging_lease_fd,
                                       **({'clone_generation': clone_generation} if clone_generation is not None else {}))
         if rc != 0:
-            check_cancel()
-            await progress("git_fallback", 55, "镜像失败，切换直连源...")
-            await _run_install_file_worker(clear_staging, cancel_event, check_cancel)
-            await _run_install_file_worker(prepare_staging, cancel_event, check_cancel)
-            await progress("git_direct", 70, "正在直连克隆（浅克隆模式）...")
-            await resource_check()
-            rc, _, _ = await _run_git_clone(item_url, staging, env, check_cancel=check_cancel,
-                                          heartbeat=heartbeat,resource_check=resource_check,lease_fd=staging_lease_fd,
-                                          **({'clone_generation': clone_generation} if clone_generation is not None else {}))
-            if rc != 0:
-                raise _GitInstallError("git_clone_failed", "仓库克隆失败，请检查网络、代理或仓库权限。")
+            raise _GitInstallError("git_clone_failed", "仓库克隆失败，请检查网络、代理或仓库权限。")
         check_cancel()
         await resource_check()
         if is_self:
+            await progress("publishing", 85, "写入更新暂存目录...")
             await _run_install_file_worker(publish_installation, cancel_event, check_cancel)
             return {"status": "success", "message": "✅ 新版本已准备就绪，重启 ComfyUI 即可生效！"}
         if prepare_target is None:
@@ -1417,6 +1411,7 @@ async def _install_git_core(item_url, account, *, request=None, cancel_event=Non
             if not installed_version:
                 raise _GitInstallError('install_failed', '无法核实技能包版本，请重新准备安装。')
         check_cancel()
+        await progress("publishing", 85, "写入目标目录...")
         await _run_install_file_worker(publish_installation, cancel_event, check_cancel)
         return {"status": "success", "installed_version": installed_version}
     except subprocess.TimeoutExpired:
@@ -1445,6 +1440,67 @@ async def _install_git_core(item_url, account, *, request=None, cancel_event=Non
                 if capacity_lease is not None: capacity_lease.__exit__(None,None,None)
 
 
+_install_event_time = ContextVar('install_event_time', default=None)
+
+
+class _InstallTiming:
+    def __init__(self, initial_stage, *, clock=None):
+        self._clock = clock or time.monotonic
+        self._started = self._clock()
+        self._last_event_time = self._started
+        self._stage = initial_stage
+        self._stage_started = self._started
+        self._stages = []
+        self._result = None
+
+    def _milliseconds(self, started, ended):
+        return max(0, int((ended - started) * 1000))
+
+    def _close_stage(self, ended):
+        self._stages.append({
+            'stage': self._stage,
+            'duration_ms': self._milliseconds(self._stage_started, ended),
+        })
+        self._stage = None
+
+    def _copy_result(self):
+        return {
+            'total_ms': self._result['total_ms'],
+            'stages': [dict(row) for row in self._result['stages']],
+        }
+
+    def _complete(self, ended):
+        if self._result is None:
+            self._close_stage(ended)
+            self._result = {
+                'total_ms': self._milliseconds(self._started, ended),
+                'stages': self._stages,
+            }
+        return self._copy_result()
+
+    def _event_time(self, occurred_at):
+        ended = self._clock() if occurred_at is None else occurred_at
+        # A heartbeat can overtake a worker event queued immediately before it.
+        self._last_event_time = max(self._last_event_time, ended)
+        return self._last_event_time
+
+    def event_fields(self, stage, *, occurred_at=None):
+        ended = self._event_time(occurred_at)
+        if stage in ('complete', 'error'):
+            return {'timings': self._complete(ended)}
+        if stage != self._stage:
+            self._close_stage(ended)
+            self._stage = stage
+            self._stage_started = ended
+        return {
+            'duration_ms': self._milliseconds(self._started, ended),
+            'stage_duration_ms': self._milliseconds(self._stage_started, ended),
+        }
+
+    def finish(self):
+        return self._complete(self._event_time(None))
+
+
 async def install_tool_handler(request):
     if not _is_local_request(request):
         return web.json_response({"error": "Forbidden: local access only"}, status=403)
@@ -1456,16 +1512,23 @@ async def install_tool_handler(request):
         return await _control_rejection(request, exc)
     except (ValueError, TypeError):
         return web.json_response({"error": "缺少下载凭证或链接"}, status=400)
+    timing = _InstallTiming('validate')
+
+    async def progress(stage, percent, message, **extra):
+        timing.event_fields(stage)
+
     try:
         result = await _install_git_core(data.get("url"), data.get("account"),
-                                         request=request, cancel_event=threading.Event())
-        return web.json_response(result)
+            request=request, cancel_event=threading.Event(), send_progress=progress)
+        return web.json_response(result | {'timings': timing.finish()})
     except _GitInstallError as exc:
-        return web.json_response({"error": exc.message, "error_code": exc.code}, status=exc.status)
+        return web.json_response({"error": exc.message, "error_code": exc.code,
+            'timings': timing.finish()}, status=exc.status)
     except _InstallClientDisconnectedError:
         raise asyncio.CancelledError() from None
     except Exception:
-        return web.json_response({"error": "安装过程发生未知错误，请检查本地目录和网络后重试。"}, status=500)
+        return web.json_response({"error": "安装过程发生未知错误，请检查本地目录和网络后重试。",
+            "error_code": "install_failed", 'timings': timing.finish()}, status=500)
 
 
 _ZIP_PROXY_URL = "https://zhiwei666-comfyui-ranking-api.hf.space/api/proxy_github_zip"
@@ -1661,10 +1724,11 @@ async def _install_zip_core(data, *, request=None, cancel_event=None, send_progr
             raise _ZipInstallError("invalid_target", "安装目标目录名不合法，已拦截", 400)
     cancel_event = cancel_event if cancel_event is not None else threading.Event()
     events = queue.Queue(maxsize=32)
-    last_event = ("downloading", 30, "正在处理资源包...", None)
+    last_event = ("downloading", 30, "正在处理资源包...", None, None)
 
     def report(stage, percent, message, *, transfer=None):
-        event = (stage, percent, message, transfer)
+        # Worker events retain their occurrence time while the bounded queue drains.
+        event = (stage, percent, message, transfer, time.monotonic())
         while True:
             try:
                 events.put_nowait(event)
@@ -1682,7 +1746,11 @@ async def _install_zip_core(data, *, request=None, cancel_event=None, send_progr
                 break
             last_event = event
             if send_progress:
-                await send_progress(*event[:3], **({"transfer": event[3]} if event[3] is not None else {}))
+                token = _install_event_time.set(event[4])
+                try:
+                    await send_progress(*event[:3], **({"transfer": event[3]} if event[3] is not None else {}))
+                finally:
+                    _install_event_time.reset(token)
 
     if request is not None:
         _check_install_request(request, cancel_event)
@@ -1713,8 +1781,10 @@ async def _install_zip_core(data, *, request=None, cancel_event=None, send_progr
                 if send_progress and not worker.done() and time.monotonic() - last_heartbeat >= 15:
                     await send_progress(last_event[0], last_event[1], "正在处理资源包...")
                     last_heartbeat = time.monotonic()
-            result = await worker
-            await drain()
+            try:
+                result = await worker
+            finally:
+                await drain()
             return result
         finally:
             if not worker.done():
@@ -1741,16 +1811,26 @@ async def install_private_tool_handler(request):
         return await _control_rejection(request, exc)
     except (ValueError, TypeError):
         return web.json_response({"error": "缺少核心鉴权参数"}, status=400)
+    timing = _InstallTiming('validate')
+
+    async def progress(stage, percent, message, **extra):
+        timing.event_fields(stage, occurred_at=_install_event_time.get())
+
     try:
-        return web.json_response(await _install_zip_core(data, request=request))
+        result = await _install_zip_core(data, request=request, send_progress=progress)
+        return web.json_response(result | {'timings': timing.finish()})
     except _ZipInstallError as exc:
         if exc.code == "download_failed":
-            return web.json_response({"status": "error", "message": exc.message, "error_code": exc.code}, status=exc.status)
-        return web.json_response({"error": exc.message, "error_code": exc.code}, status=exc.status)
+            body = {"status": "error", "message": exc.message, "error_code": exc.code,
+                'timings': timing.finish()}
+        else:
+            body = {"error": exc.message, "error_code": exc.code, 'timings': timing.finish()}
+        return web.json_response(body, status=exc.status)
     except _InstallClientDisconnectedError:
         raise asyncio.CancelledError() from None
     except Exception:
-        return web.json_response({"error": "本地安装失败，请检查目标目录和磁盘状态后重试。"}, status=500)
+        return web.json_response({"error": "本地安装失败，请检查目标目录和磁盘状态后重试。",
+            "error_code": "install_failed", 'timings': timing.finish()}, status=500)
 
 
 async def install_tool_stream_handler(request):
@@ -1771,12 +1851,14 @@ async def install_tool_stream_handler(request):
     })
     await resp.prepare(request)
     cancel_event = threading.Event()
+    timing = _InstallTiming('validate')
 
     async def send_progress(stage, progress, message, status=None, **extra):
         event = {"stage": stage, "progress": progress, "message": message}
         if status:
             event["status"] = status
         event.update(extra)
+        event.update(timing.event_fields(stage))
         try:
             await resp.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode('utf-8'))
         except (ConnectionError, RuntimeError):
@@ -1825,12 +1907,14 @@ async def install_private_tool_stream_handler(request):
     })
     await resp.prepare(request)
     cancel_event = threading.Event()
+    timing = _InstallTiming('validate')
 
     async def send_progress(stage, progress, message, status=None, **extra):
         event = {"stage": stage, "progress": progress, "message": message}
         if status:
             event["status"] = status
         event.update(extra)
+        event.update(timing.event_fields(stage, occurred_at=_install_event_time.get()))
         try:
             await resp.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode('utf-8'))
         except (ConnectionError, RuntimeError):

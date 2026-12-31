@@ -5,6 +5,19 @@ import math
 import time
 
 
+def check_origin_content_type(request, error):
+    """带浏览器的本机控制请求只接受单一 JSON 媒体类型；CLI 无 Origin 保持兼容。"""
+    headers = getattr(request, 'headers', None)
+    if headers is None or headers.get('Origin') is None:
+        return
+    names = [name.lower() for name, _ in getattr(request, 'raw_headers', ())]
+    if names.count(b'content-type') != 1:
+        raise error(415)
+    content_type = headers.get('Content-Type', '')
+    if content_type.split(';', 1)[0].strip().lower() != 'application/json':
+        raise error(415)
+
+
 def check_headers(request, max_bytes, error):
     encoding = request.headers.get('Content-Encoding', '').strip().lower()
     if encoding not in ('', 'identity'):
@@ -13,6 +26,7 @@ def check_headers(request, max_bytes, error):
     if (names.count(b'content-encoding') > 1 or names.count(b'content-length') > 1
             or (b'content-length' in names and b'transfer-encoding' in names)):
         raise error()
+    check_origin_content_type(request, error)
     declared = request.content_length
     if declared is not None and declared > max_bytes:
         raise error(413)

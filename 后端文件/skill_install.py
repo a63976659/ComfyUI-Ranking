@@ -171,8 +171,12 @@ class SkillInstallService:
                 return dict(status='success', phase='discarded', installed=False)
             if action not in ('prepare', 'commit'):
                 raise SkillPackageError('invalid_request')
+            if progress:
+                await progress('source_check', 5, '核对安装来源...')
             source = await self._file(lambda: self._source(parameters, event), event, request)
             if action == 'commit':
+                if progress:
+                    await progress('publishing', 90, '写入技能目录...')
                 result = await self._file(lambda: sessions.commit(parameters, source=source,
                     check_cancel=lambda: self.api._raise_if_install_cancelled(event)), event, request)
                 return result | {'phase': 'complete'}
@@ -219,6 +223,8 @@ class SkillInstallService:
                 version = result.get('installed_version')
                 name = parse_source(source['repository'], self.api._valid_git_url)['name']
                 subdirectory = ()
+            if progress:
+                await progress('plan_ready', 90, '保存安装预览...')
             value = await self._file(lambda: sessions.ready_owned(parameters['plan_id'], data, version, name,
                 subdirectory, check_cancel=lambda: self.api._raise_if_install_cancelled(event)), event, request)
             failed = False
@@ -360,6 +366,7 @@ async def skill_install_handler(request):
     })
     await response.prepare(request)
     cancel = threading.Event()
+    timing = api._InstallTiming('setup')
     async def send(value):
         try:
             await asyncio.wait_for(response.write(('data: ' + json.dumps(value, ensure_ascii=False) + '\n\n').encode('utf-8')), timeout=10)
@@ -367,10 +374,12 @@ async def skill_install_handler(request):
             cancel.set()
             raise api._InstallClientDisconnectedError() from None
     async def progress(stage, progress, message, **extra):
-        await send(dict(stage=stage, progress=progress, message=message, **extra))
+        value = dict(stage=stage, progress=progress, message=message, **extra)
+        value.update(timing.event_fields(stage, occurred_at=api._install_event_time.get()))
+        await send(value)
     try:
         result = await SERVICE.execute(action, data, request=request, progress=progress, cancel_event=cancel)
-        await send(result | {'stage': 'complete', 'progress': 100})
+        await send(result | {'stage': 'complete', 'progress': 100} | timing.event_fields('complete'))
     except asyncio.CancelledError:
         cancel.set()
         raise
@@ -386,7 +395,7 @@ async def skill_install_handler(request):
         })
         try:
             await send(dict(status='error', stage='error', progress=-1, error_code=code,
-                            outcomeUnknown=unknown))
+                            outcomeUnknown=unknown, **timing.event_fields('error')))
         except api._InstallClientDisconnectedError:
             return response
     with contextlib.suppress(ConnectionError, RuntimeError, asyncio.TimeoutError):

@@ -535,6 +535,24 @@ async def _cached_file_size_owned(local_path):
         print(f"[ComfyUI-Ranking] [!] Cache metadata unavailable: {type(error).__name__}")
         return -1
 
+
+def _cached_file_mtime(local_path):
+    info = os.stat(local_path, follow_symlinks=False)
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
+        return 0
+    return info.st_mtime_ns
+
+
+async def _cached_file_mtime_owned(local_path):
+    try:
+        return await _call_media_metadata(_cached_file_mtime, local_path)
+    except _media.MediaTransferError:
+        return -2
+    except OSError as error:
+        print(f"[ComfyUI-Ranking] [!] Cache metadata unavailable: {type(error).__name__}")
+        return -1
+
 # 视频缓存限制：100MB，平衡常见短视频需求与磁盘占用
 MAX_VIDEO_SIZE = 100 * 1024 * 1024  # 100MB
 # 🔒 图片缓存上限：20MB，防止恶意超大文件打爆内存
@@ -693,7 +711,10 @@ def _image_cache_response(request, path, info):
     """复用请求公开条件/Range解析器，保持原FileResponse缓存校验语义。"""
     value = f'{info.st_mtime_ns:x}-{info.st_size:x}'
     content_type, _ = mimetypes.guess_type(path)
-    response = web.StreamResponse(headers={'Content-Type': content_type or 'image/jpeg'})
+    response = web.StreamResponse(headers={
+        'Content-Type': content_type or 'image/jpeg',
+        'Cache-Control': 'public, max-age=86400',
+    })
     response.etag = value
     response.last_modified = info.st_mtime
     matching = request.if_match
@@ -780,6 +801,8 @@ async def cache_image_handler(request):
     
     核心原则：本地缓存文件永远优先，网络下载是 fallback
     """
+    if not _is_local_request(request):
+        return web.Response(status=403, text="Forbidden: local access only")
     url = request.query.get("url")
     if not url:
         return web.Response(status=400, text="Missing url")
@@ -856,11 +879,15 @@ async def cache_image_handler(request):
             async with _new_safe_session() as session:
                 headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Accept-Encoding': 'identity'}
                 async with asyncio.timeout(image_timeout.total):
-                    async with await _get_with_safe_redirects(session, url, headers=headers, timeout=image_timeout, auto_decompress=False) as response:
+                    content = await _download_image_ranged(session, url, headers, image_timeout, MAX_IMAGE_SIZE)
+                    if content is not None:
                         _record_upstream_success()
-                        if response.status != 200:
-                            return web.Response(status=response.status, text=f"Upstream returned {response.status}")
-                        content = await _media.read_image_body(response, MAX_IMAGE_SIZE)
+                    else:
+                        async with await _get_with_safe_redirects(session, url, headers=headers, timeout=image_timeout, auto_decompress=False) as response:
+                            _record_upstream_success()
+                            if response.status != 200:
+                                return web.Response(status=response.status, text=f"Upstream returned {response.status}")
+                            content = await _media.read_image_body(response, MAX_IMAGE_SIZE)
                 await _write_image_cache_coordinated(request, local_path, content)
             # 上游所属资源关闭后才交付缓存正文，保持调用方收尾契约。
             return await _serve_cached_image(request, local_path)
@@ -886,6 +913,82 @@ async def cache_image_handler(request):
         return web.Response(status=500, text="Image proxy internal error")
 
 
+# 大图多连接 Range 下载：首个请求兼作探测与首块；余下分块并发，不支持 Range 或失败回退单连接。
+IMAGE_PARALLEL_CHUNK = 2 * 1024 * 1024
+IMAGE_PARALLEL_CONCURRENCY = 4
+IMAGE_PARALLEL_RETRIES = 1
+
+
+async def _download_image_ranged(session, url, headers, timeout, limit):
+    """首块 Range 请求兼作探测；大文件余下分块并发下载，非 200/206 返回 None 走单连接。"""
+    first_end = IMAGE_PARALLEL_CHUNK - 1
+    first_headers = {**headers, 'Range': f'bytes=0-{first_end}'}
+    async with await _get_with_safe_redirects(session, url, headers=first_headers,
+                                               timeout=timeout, auto_decompress=False) as response:
+        if response.status == 200:
+            # 源站忽略 Range：响应正文即完整文件
+            return await _media.read_image_body(response, limit)
+        if response.status != 206:
+            return None
+        match = re.fullmatch(r'bytes 0-([0-9]{1,19})/([0-9]{1,19})',
+                             (response.headers.get('Content-Range') or '').strip())
+        if not match:
+            return None
+        first_end_actual, total = int(match.group(1)), int(match.group(2))
+        if (total <= 0 or total > limit or first_end_actual != min(first_end, total - 1)
+                or (response.headers.get('Content-Encoding') or '').strip().lower() not in ('', 'identity')):
+            return None
+        first = await _media.read_image_body(response, first_end_actual + 1)
+    if len(first) != first_end_actual + 1:
+        raise _media.MediaTransferError()
+    if first_end_actual + 1 >= total:
+        return first
+    ranges = [(start, min(start + IMAGE_PARALLEL_CHUNK, total) - 1)
+              for start in range(first_end_actual + 1, total, IMAGE_PARALLEL_CHUNK)]
+    buffer = bytearray(total)
+    buffer[:len(first)] = first
+    semaphore = asyncio.Semaphore(IMAGE_PARALLEL_CONCURRENCY)
+
+    async def fetch(start, end):
+        expected = end - start + 1
+        for attempt in range(IMAGE_PARALLEL_RETRIES + 1):
+            try:
+                chunk_headers = {**headers, 'Range': f'bytes={start}-{end}'}
+                async with semaphore:
+                    async with await _get_with_safe_redirects(session, url, headers=chunk_headers,
+                            timeout=timeout, auto_decompress=False) as response:
+                        content_range = (response.headers.get('Content-Range') or '').strip()
+                        if response.status != 206 or content_range != f'bytes {start}-{end}/{total}':
+                            raise _media.MediaTransferError()
+                        if (response.headers.get('Content-Encoding') or '').strip().lower() not in ('', 'identity'):
+                            raise _media.MediaTransferError()
+                        data = await _media.read_image_body(response, expected)
+                if len(data) != expected:
+                    raise _media.MediaTransferError()
+                buffer[start:end + 1] = data
+                return
+            except (UnsafeRemoteURLError, asyncio.CancelledError):
+                raise
+            except (aiohttp.ClientError, _media.MediaTransferError, TimeoutError, OSError):
+                if attempt >= IMAGE_PARALLEL_RETRIES:
+                    raise _media.MediaTransferError() from None
+
+    tasks = [asyncio.create_task(fetch(start, end)) for start, end in ranges]
+    try:
+        await asyncio.gather(*tasks)
+    except (asyncio.CancelledError, UnsafeRemoteURLError):
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    except _media.MediaTransferError:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return None  # 分块失败回退单连接，保持原有错误分类
+    return buffer
+
+
 async def _serve_video_file(request, file_path, file_size=None):
     """使用 StreamResponse 流式返回视频文件，支持 HTTP Range 请求（视频 seek 必需）"""
     if file_size is None:
@@ -896,10 +999,38 @@ async def _serve_video_file(request, file_path, file_size=None):
         return web.Response(status=500, text='Cache metadata unavailable')
     if file_size == 0:
         return web.Response(status=404, text='Cache file unavailable')
+    mtime_ns = await _cached_file_mtime_owned(file_path)
+    if mtime_ns == -2:
+        return _media_busy_response()
+    if mtime_ns < 0:
+        return web.Response(status=500, text='Cache metadata unavailable')
     content_type, _ = mimetypes.guess_type(file_path)
     content_type = content_type or 'video/mp4'
 
+    # 缓存命中带 ETag/Last-Modified 与一天新鲜度，浏览器可复用分段缓存并按条件请求复查。
+    etag = f'{mtime_ns:x}-{file_size:x}'
+    last_modified = mtime_ns / 1_000_000_000
+    base_headers = {
+        'Content-Type': content_type,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'public, max-age=86400',
+    }
+    if_none_match = request.if_none_match
+    if if_none_match is not None:
+        not_modified = _image_cache_etag_matches(etag, if_none_match, True)
+    else:
+        if_modified_since = request.if_modified_since
+        not_modified = if_modified_since is not None and last_modified <= if_modified_since.timestamp()
+    if not_modified:
+        resp = web.Response(status=304, headers=dict(base_headers))
+        resp.etag = etag
+        resp.last_modified = last_modified
+        return resp
+
     range_header = request.headers.get('Range')
+    if_range = request.if_range
+    if range_header and if_range is not None and last_modified > if_range.timestamp():
+        range_header = None  # 文件已更新，忽略旧 Range，回退完整 200
     if range_header:
         # 解析 Range: bytes=start-end
         try:
@@ -925,18 +1056,20 @@ async def _serve_video_file(request, file_path, file_size=None):
             end = file_size - 1
 
         resp = web.StreamResponse(status=206, headers={
-            'Content-Type': content_type,
-            'Accept-Ranges': 'bytes',
+            **base_headers,
             'Content-Range': f'bytes {start}-{end}/{file_size}',
             'Content-Length': str(end - start + 1),
         })
+        resp.etag = etag
+        resp.last_modified = last_modified
         return await _deliver_cached_video(request, resp, file_path, start, end)
     else:
         resp = web.StreamResponse(status=200, headers={
-            'Content-Type': content_type,
-            'Accept-Ranges': 'bytes',
+            **base_headers,
             'Content-Length': str(file_size),
         })
+        resp.etag = etag
+        resp.last_modified = last_modified
         return await _deliver_cached_video(request, resp, file_path, 0, file_size-1)
 
 
@@ -1008,6 +1141,8 @@ async def cache_video_handler(request):
     - 单文件最大 100MB，超过直接转发不缓存
     - 整个上游链路软超时300秒，读取/发送当前块各15秒
     """
+    if not _is_local_request(request):
+        return web.Response(status=403, text="Forbidden: local access only")
     url = request.query.get("url")
     if not url:
         return web.Response(status=400, text="Missing url")
@@ -1224,7 +1359,9 @@ CACHE_MANAGEMENT_MAX_ENTRIES = 100000
 
 
 class _CacheManagementError(Exception):
-    def __init__(self, status=400, message='Invalid JSON body'):
+    def __init__(self, status=400, message=None):
+        if message is None:
+            message = 'Unsupported Media Type' if status == 415 else 'Invalid JSON body'
         self.status, self.message = status, message
 
 
