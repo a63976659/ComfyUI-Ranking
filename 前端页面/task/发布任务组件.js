@@ -10,9 +10,11 @@ import { showToast, showConfirm } from "../components/UI交互提示组件.js";
 import { t } from "../components/用户体验增强.js";
 import { removeCache, removeCacheByPrefix } from "../components/性能优化工具.js";
 import { compressImageForUpload } from "../market/发布内容_提交引擎.js";
+import { validateImageFile } from "../market/图片文件检查.js";
 import { escapeHtml, TASK_LIMITS, IMAGE_PROCESS } from "../core/全局配置.js";
 import { createPublishSubmissionScope } from "../market/发布提交生命周期.js";
 import { createPublishFieldErrors } from "../market/发布字段错误.js";
+import { bindPublishDropZone, publishFileKind } from "../market/发布文件选择可访问性.js";
 
 function readTaskDeadline(value) {
     if (typeof value !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(value)) return null;
@@ -342,24 +344,29 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
     btnAddImage.onclick = () => {
         if (!scope.isCurrent() || submitting) return;
         if (selectedImages.length + readers.size >= TASK_LIMITS.MAX_REFERENCE_IMAGES) {
-            showToast(t('task.max_6_images'), "warning");
+            showToast(t('task.max_9_images'), "warning");
             return;
         }
         refImagesInput.click();
     };
     
-    refImagesInput.onchange = () => {
+    const addReferenceFiles = async (files) => {
         if (!scope.isCurrent() || submitting) return;
-        const files = Array.from(refImagesInput.files);
-        refImagesInput.value = '';
-        for (const file of files) {
+        for (const file of Array.from(files || [])) {
             if (selectedImages.length + readers.size >= TASK_LIMITS.MAX_REFERENCE_IMAGES) {
-                showToast(t('task.max_6_images'), 'warning'); break;
+                showToast(t('task.max_9_images'), 'warning'); break;
             }
-            if (typeof file.type !== 'string' || !file.type.startsWith('image/')) continue;
-            if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > IMAGE_PROCESS.MAX_INPUT_BYTES) {
+            if (!Number.isSafeInteger(file?.size) || file.size <= 0 || file.size > IMAGE_PROCESS.MAX_INPUT_BYTES) {
                 showToast(t('task.image_size_limit', { max: IMAGE_PROCESS.MAX_INPUT_BYTES / (1024 * 1024) }), 'warning');
                 continue;
+            }
+            let candidate = file;
+            if (typeof file.type !== 'string' || !file.type.startsWith('image/')) {
+                try {
+                    const detected = await validateImageFile(file);
+                    candidate = new File([file], file.name || 'image', { type: detected.type });
+                } catch { continue; }
+                if (!scope.isCurrent() || submitting) return;
             }
             const reader = new FileReader();
             readers.add(reader);
@@ -377,7 +384,7 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
                 if (typeof e.target?.result !== 'string' || !e.target.result.startsWith('data:image/')) {
                     showToast(t('image.load_failed'), 'error'); return;
                 }
-                selectedImages.push({ file, dataUrl: e.target.result });
+                selectedImages.push({ file: candidate, dataUrl: e.target.result });
                 renderImagePreview();
             };
             reader.onerror = reader.onabort = fail;
@@ -385,14 +392,21 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
                 if (!readers.has(reader)) return;
                 fail(); try { reader.abort(); } catch {}
             }, IMAGE_PROCESS.TIMEOUT));
-            try { reader.readAsDataURL(file); } catch { fail(); }
+            try { reader.readAsDataURL(candidate); } catch { fail(); }
         }
+    };
+    refImagesInput.onchange = () => {
+        if (!scope.isCurrent() || submitting) return;
+        const files = Array.from(refImagesInput.files);
+        refImagesInput.value = '';
+        addReferenceFiles(files);
     };
     
     const renderImagePreview = () => {
         imagePreview.innerHTML = selectedImages.map((img, i) => `
-            <div class="task-publish__image">
+            <div class="task-publish__image" draggable="true" data-index="${i}">
                 <img alt="${escapeHtml(t('task.reference_images'))} ${i + 1}" src="${escapeHtml(img.dataUrl)}" class="task-publish__preview">
+                ${i === 0 ? `<span class="cover-label ranking-publish__cover-label">${escapeHtml(t('post.cover'))}</span>` : ''}
                 <button type="button" aria-label="${escapeHtml(t('task.remove_reference_image', { index: i + 1 }))}" class="btn-remove-img task-publish__remove" data-index="${i}">×</button>
             </div>
         `).join("");
@@ -410,6 +424,33 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
                     target.focus();
                 }
             };
+        });
+
+        // 拖拽排序：第一张自动成为封面
+        let dragIndex = null;
+        imagePreview.querySelectorAll(".task-publish__image").forEach((wrapper, index) => {
+            wrapper.ondragstart = (event) => {
+                if (!scope.isCurrent() || submitting || event.target !== wrapper) { event.preventDefault?.(); return; }
+                dragIndex = index;
+                if (event.dataTransfer) {
+                    event.dataTransfer.effectAllowed = 'move';
+                    event.dataTransfer.setData('text/plain', String(index));
+                }
+            };
+            wrapper.ondragover = (event) => {
+                if (dragIndex === null || dragIndex === index) return;
+                event.preventDefault();
+                if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            };
+            wrapper.ondrop = (event) => {
+                if (dragIndex === null || dragIndex === index) return;
+                event.preventDefault(); event.stopPropagation();
+                const [moved] = selectedImages.splice(dragIndex, 1);
+                selectedImages.splice(index, 0, moved);
+                dragIndex = null;
+                renderImagePreview();
+            };
+            wrapper.ondragend = () => { dragIndex = null; };
         });
         
         btnAddImage.style.display = selectedImages.length >= TASK_LIMITS.MAX_REFERENCE_IMAGES ? "none" : "block";
@@ -548,6 +589,11 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
         }
     };
     
+    scope.addCleanup(bindPublishDropZone(container, [{
+        accept: file => publishFileKind(file) === 'image',
+        canAccept: () => scope.isCurrent() && !submitting && !refImagesInput.disabled && !publishBtn.disabled,
+        onFiles: files => addReferenceFiles(files),
+    }], scope.confirmationSignal));
     renderPriceSummary();
     return container;
 }

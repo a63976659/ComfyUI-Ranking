@@ -10,8 +10,6 @@ import { showToast } from "./UI交互提示组件.js";
 import { t } from "./用户体验增强.js";
 import { captureRequestSession } from "../core/网络请求_基础设施.js";
 import { getUser } from "../core/状态管理.js";
-// 本模块内部也需要转义（下方 renderInteractionButtonsHTML）；re-export 不会绑定本地标识符，故单独 import
-import { escapeHtml } from "../core/全局配置.js";
 
 // 开发模式检测，仅在本地环境输出调试日志
 const DEBUG = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
@@ -73,46 +71,6 @@ export async function recordView(apiMethod, contentId, cachePrefix, onSuccess = 
         DEBUG && console.warn('浏览量记录失败');
     }
     return null;
-}
-
-// ==========================================
-// 👍 点赞/收藏按钮 HTML 生成
-// ==========================================
-
-/**
- * 生成点赞/收藏按钮的 HTML
- * @param {Object} data - 内容数据，包含 likes, favorites, liked_by, favorited_by
- * @param {string} currentAccount - 当前用户账号
- * @param {Object} options - 配置选项
- * @param {boolean} options.showTip - 是否显示打赏按钮
- * @param {string} options.tipText - 打赏按钮文字
- * @returns {string} HTML字符串
- */
-export function renderInteractionButtonsHTML(data, currentAccount, options = {}) {
-    const { showTip = true, tipText = t('post.tip_author') } = options;
-    
-    const isLiked = data.liked_by?.includes(currentAccount) || false;
-    const isFavorited = data.favorited_by?.includes(currentAccount) || false;
-    
-    const likeBtn = `
-        <button id="btn-like" style="background: ${isLiked ? '#FF5722' : '#333'}; border: 1px solid ${isLiked ? '#FF5722' : '#555'}; color: #fff; padding: 8px 16px; border-radius: 20px; cursor: pointer; font-size: 13px; display: flex; align-items: center; gap: 6px; transition: 0.2s;">
-            ❤️ <span id="like-count">${data.likes || 0}</span>
-        </button>
-    `;
-    
-    const favoriteBtn = `
-        <button id="btn-favorite" style="background: ${isFavorited ? '#FFC107' : '#333'}; border: 1px solid ${isFavorited ? '#FFC107' : '#555'}; color: ${isFavorited ? '#000' : '#fff'}; padding: 8px 16px; border-radius: 20px; cursor: pointer; font-size: 13px; display: flex; align-items: center; gap: 6px; transition: 0.2s;">
-            🔖 <span id="favorite-count">${data.favorites || 0}</span>
-        </button>
-    `;
-    
-    const tipBtn = showTip ? `
-        <button id="btn-tip" style="background: #333; border: 1px solid #555; color: #fff; padding: 8px 16px; border-radius: 20px; cursor: pointer; font-size: 13px; display: flex; align-items: center; gap: 6px; transition: 0.2s;">
-            💰 ${escapeHtml(tipText)}
-        </button>
-    ` : '';
-    
-    return `${likeBtn}${favoriteBtn}${tipBtn}`;
 }
 
 // ==========================================
@@ -231,30 +189,6 @@ export async function handleToggleFavorite(apiMethod, contentId, buttonEl, count
         inactiveAction: 'unfavorited',
         isCurrent: options.isCurrent
     });
-}
-
-// ==========================================
-// 🎁 打赏相关工具函数
-// ==========================================
-
-/**
- * 生成打赏金额选择对话框的 HTML
- * @param {Array<number>} amounts - 金额选项，默认 [10, 50, 100, 500]
- * @returns {string} HTML字符串
- */
-export function renderTipDialogHTML(amounts = [10, 50, 100, 500]) {
-    const amountButtons = amounts.map(amount => `
-        <button class="tip-amount" data-amount="${amount}" style="background: #333; border: 1px solid #555; color: #fff; padding: 10px 20px; border-radius: 6px; cursor: pointer;">${amount} ${t('task.points')}</button>
-    `).join('');
-    
-    return `
-        <div style="display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-bottom: 15px;">
-            ${amountButtons}
-        </div>
-        <div style="display: flex; gap: 10px;">
-            <button id="tip-cancel" style="flex: 1; background: #333; border: 1px solid #555; color: #fff; padding: 10px; border-radius: 6px; cursor: pointer;">${t('common.cancel')}</button>
-        </div>
-    `;
 }
 
 /**

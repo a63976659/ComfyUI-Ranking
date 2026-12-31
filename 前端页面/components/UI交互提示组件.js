@@ -525,7 +525,6 @@ export function showRetryDialog(message, retryFn, options = {}) {
         const descriptionId = `ui-dialog-description-${dialogId}`;
         const box = _createDialogBox({
             width: "400px",
-            background: "linear-gradient(145deg, #2a2a2a, #1f1f1f)",
             borderRadius: "16px",
             padding: "28px",
             boxShadow: "0 15px 50px rgba(0,0,0,0.5)",
@@ -661,7 +660,7 @@ export function showLoading(message = t('feedback.processing')) {
         left: "0",
         width: "100vw",
         height: "100vh",
-        background: "rgba(0,0,0,0.5)",
+        background: "rgba(0,0,0,0.65)",
         backdropFilter: "blur(2px)",
         display: "flex",
         flexDirection: "column",
@@ -674,7 +673,7 @@ export function showLoading(message = t('feedback.processing')) {
     });
     
     loadingOverlay.innerHTML = `
-        <div class="loading-spinner" style="width: 48px; height: 48px; border: 4px solid var(--border-color, #333); border-top-color: #2196F3; border-radius: 50%; animation: spin 0.8s linear infinite;"></div>
+        <div class="loading-spinner" style="width: 48px; height: 48px; border: 4px solid rgba(255,255,255,0.3); border-top-color: #fff; border-radius: 50%; animation: spin 0.8s linear infinite;"></div>
         <div class="loading-text" style="color: #fff; font-size: 14px; font-weight: 500;">${escapeHtml(message)}</div>
     `;
     

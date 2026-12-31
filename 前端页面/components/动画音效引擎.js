@@ -39,6 +39,9 @@ const SOUND_CONFIGS = {
     pop:    { type: 'sine', freqStart: 600, freqEnd: 400, duration: 0.08, gain: 0.1 },
 };
 
+// 私信提示音：上扬双频滑音，独立于榜单动画音效开关
+const MESSAGE_SOUND_CONFIG = { type: 'sine', freqStart: 880, freqEnd: 1320, duration: 0.22, gain: 0.14 };
+
 // 通用音效合成播放函数
 function _playSynthSound(ctx, config) {
     let oscillator = null;
@@ -132,6 +135,20 @@ export async function playSound(type = 'whoosh') {
                 if (SOUND_CONFIGS[type]) _playSynthSound(ctx, SOUND_CONFIGS[type]);
                 break;
         }
+    } catch (e) {
+        console.warn('音效播放失败');
+    }
+}
+
+/**
+ * 播放新私信提示音（受 enableMessageSound 设置控制，首次交互后 AudioContext 已预热）
+ */
+export async function playMessageSound() {
+    if (getSettings().enableMessageSound === false) return;
+    const ctx = await resumeAudioContext();
+    if (!ctx) return;
+    try {
+        _playSynthSound(ctx, MESSAGE_SOUND_CONFIG);
     } catch (e) {
         console.warn('音效播放失败');
     }
@@ -555,7 +572,7 @@ export function initAnimationEngine() {
     
     // 🔒 在用户首次交互时预热 AudioContext
     const warmupAudio = () => {
-        if (getSettings().enableSoundEffects) resumeAudioContext();
+        if (getSettings().enableSoundEffects || getSettings().enableMessageSound !== false) resumeAudioContext();
         document.removeEventListener('click', warmupAudio);
         document.removeEventListener('keydown', warmupAudio);
     };

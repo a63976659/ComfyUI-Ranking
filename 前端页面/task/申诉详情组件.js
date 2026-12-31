@@ -210,7 +210,7 @@ export function createDisputeDetailView(disputeId, currentUser, onBack) {
                 for (const [index, file] of files.entries()) {
                     if (!current()) return;
                     if (uploaded.length >= UI.MAX_DISPUTE_EVIDENCE) {
-                        showToast(t('dispute.max_6_images'), 'warning'); break;
+                        showToast(t('dispute.max_9_images'), 'warning'); break;
                     }
                     progress.textContent = t('dispute.uploading', { current: index + 1, total: files.length });
                     try {

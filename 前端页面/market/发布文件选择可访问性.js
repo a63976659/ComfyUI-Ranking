@@ -43,13 +43,24 @@ export function bindPublishFilePicker(area, input, label, signal) {
     bindings.set(area, sync); sync(); return dispose;
 }
 
-/** 本地文件拖入与缩略图内部排序分开处理，复用表单原图片接收函数。 */
-export function bindPublishImageDrop(area, input, onFiles, canAccept, signal) {
+/** 发布上传的本地文件分类；扩展名兜底覆盖浏览器未给出 MIME 的拖入文件。 */
+export function publishFileKind(file) {
+    const type = typeof file?.type === 'string' ? file.type.toLowerCase() : '';
+    const name = typeof file?.name === 'string' ? file.name.toLowerCase() : '';
+    if (type.startsWith('image/') || /\.(png|jpe?g|jfif|gif|webp|bmp|avif|heic|heif)$/.test(name)) return 'image';
+    if (type.startsWith('video/') || /\.(mp4|webm|mov)$/.test(name)) return 'video';
+    if (type.startsWith('audio/') || /\.(mp3|wav|m4a|ogg)$/.test(name)) return 'audio';
+    if (type === 'application/json' || /\.json$/.test(name)) return 'json';
+    return '';
+}
+
+/** 发布页整页接收本地文件拖入：捕获阶段阻止默认打开，按当前可用路由分发且每个文件只交给首个匹配入口。 */
+export function bindPublishDropZone(area, routes, signal) {
     let disposed = false;
     const hasFiles = event => Array.from(event.dataTransfer?.types || []).includes('Files')
         || (event.type === 'drop' && event.dataTransfer?.files?.length > 0);
-    const enabled = () => !disposed && !signal?.aborted && !input.disabled
-        && area.isConnected && area.getClientRects().length > 0 && canAccept();
+    const enabled = () => !disposed && !signal?.aborted && area.isConnected
+        && area.getClientRects().length > 0 && routes.some(route => route.canAccept());
     const onDrag = event => {
         if (!hasFiles(event)) return;
         event.preventDefault(); event.stopImmediatePropagation();
@@ -58,7 +69,19 @@ export function bindPublishImageDrop(area, input, onFiles, canAccept, signal) {
     const onDrop = event => {
         if (!hasFiles(event)) return;
         event.preventDefault(); event.stopImmediatePropagation();
-        if (enabled()) onFiles(Array.from(event.dataTransfer.files || []));
+        if (disposed || signal?.aborted || !area.isConnected || area.getClientRects().length === 0) return;
+        const files = Array.from(event.dataTransfer?.files || []);
+        if (!files.length) return;
+        const buckets = new Map();
+        for (const file of files) {
+            for (const route of routes) {
+                if (!route.canAccept() || !route.accept(file)) continue;
+                if (!buckets.has(route)) buckets.set(route, []);
+                buckets.get(route).push(file);
+                break;
+            }
+        }
+        for (const [route, matched] of buckets) route.onFiles(matched);
     };
     const dispose = () => {
         if (disposed) return;

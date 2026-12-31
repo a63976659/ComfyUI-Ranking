@@ -74,11 +74,6 @@ function processAvatar(file) {
  * @returns {Promise<File>} - 处理后的文件
  */
 export async function compressImageForUpload(file) {
-    // 如果不是图片文件，直接返回
-    if (!file.type || !file.type.startsWith('image/')) {
-        return file;
-    }
-
     if (!Number.isFinite(file.size) || file.size < 0 || file.size > IMAGE_PROCESS.MAX_INPUT_BYTES) {
         throw new Error('Image exceeds upload budget');
     }

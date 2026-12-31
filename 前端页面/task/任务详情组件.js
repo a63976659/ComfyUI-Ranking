@@ -13,7 +13,7 @@ import { eventBus, EVENTS } from "../core/状态管理.js";
 import { createTaskViewScope, subscribeTaskSessionChanges } from "./任务视图生命周期.js";
 import { showToast } from "../components/UI交互提示组件.js";
 import { t } from "../components/用户体验增强.js";
-import { API, CACHE, PLACEHOLDERS, TASK_LIMITS, getCachedProfile, getProfileWithSWR, normalizeProfileImageUrl, isAdmin, IS_WEB_MODE } from "../core/全局配置.js";
+import { API, CACHE, PLACEHOLDERS, TASK_LIMITS, UI, PUBLISH_MEDIA_LIMITS, getCachedProfile, getProfileWithSWR, normalizeProfileImageUrl, isAdmin, IS_WEB_MODE } from "../core/全局配置.js";
 import { removeCache, findInListCache, requireListResponseData, getListRefreshFailureMessage } from "../components/性能优化工具.js";
 import { globalModal } from "../components/全局弹窗管理器.js";
 import { compressImageForUpload } from "../market/发布内容_提交引擎.js";
@@ -958,14 +958,16 @@ function showSubmitDialog(task, currentUser) {
     });
     confirmBtn.onclick = async () => {
         if (phase !== "idle" || !taskModalCurrent(content)) return;
-        const files = Array.from(filesInput.files || []);
+        const allFiles = Array.from(filesInput.files || []);
         const note = noteInput.value;
-        if (!files.length) {
+        if (!allFiles.length) {
             filesInput.setAttribute("aria-invalid", "true");
             filesInput.focus();
             showToast(t('task.please_upload_deliverables'), "warning");
             return;
         }
+        const files = allFiles.slice(0, PUBLISH_MEDIA_LIMITS.MAX_IMAGES);
+        if (files.length < allFiles.length) showToast(t('task.max_9_images'), "warning");
         if (typeof taskId !== "string" || !taskId.trim()) {
             showToast(t('task.submit_failed'), "error");
             return;
@@ -1498,8 +1500,8 @@ function showDisputeDialog(task, currentUser) {
     fileInput.onchange = (e) => {
         if (closed || submitting || unconfirmed || !taskModalCurrent(content)) return;
         for (const file of e.target.files) {
-            if (evidenceFiles.length >= 6) {
-                showToast(t('dispute.max_6_images'), "warning");
+            if (evidenceFiles.length >= UI.MAX_DISPUTE_EVIDENCE) {
+                showToast(t('dispute.max_9_images'), "warning");
                 break;
             }
             evidenceFiles.push(file);

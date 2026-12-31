@@ -6,7 +6,8 @@ import { handlePublishSubmit } from "./发布内容_提交引擎.js";
 import { t } from "../components/用户体验增强.js";
 import { showConfirm, showToast } from "../components/UI交互提示组件.js";
 import { globalModal } from "../components/全局弹窗管理器.js";
-import { escapeHtml, TYPE_RULES, areKeyboardShortcutsEnabled } from "../core/全局配置.js";
+import { escapeHtml, TYPE_RULES, areKeyboardShortcutsEnabled, PUBLISH_MEDIA_LIMITS } from "../core/全局配置.js";
+import { bindPublishDropZone, publishFileKind } from "./发布文件选择可访问性.js";
 
 // ==========================================
 // 📌 模块级常量
@@ -472,23 +473,41 @@ export function createPublishView(currentUser, onBackCallback, onSuccessCallback
     
     updateFormView();
 
-    // 文件头确认后才创建预览，迟到选择不覆盖后一次选择。
+    // 文件头确认后才创建预览，迟到选择不覆盖后一次选择；新发布按剩余额度追加，编辑模式重选覆盖原图。
     let previewGeneration = 0, previewPending = false, resumeDisabled = false;
     const previewUrls = new Set();
     const releasePreviews = () => {
         for (const url of previewUrls) URL.revokeObjectURL(url);
         previewUrls.clear();
     };
-    imagesInput.onchange = async (e) => {
+    const renderSelectedFiles = () => {
+        releasePreviews(); imagesPreview.replaceChildren();
+        for (const [index, file] of imageFiles.entries()) {
+            const url = URL.createObjectURL(file); previewUrls.add(url);
+            imagesPreview.appendChild(_createImagePreviewWrapper(url, index));
+        }
+        updateCoverMark(imagesPreview);
+        setupImageDragSort(imagesPreview, imageFiles, { isCurrent: () => submissionScope?.isCurrent(), focusEmpty: () => { if (submissionScope?.isCurrent() && imagesInput.isConnected) imagesInput.focus({ preventScroll: true }); } });
+    };
+    const addImageFiles = async (selectedFiles) => {
         if (!submissionScope?.isCurrent()) return;
-        const rawFiles = Array.from(e.target.files).slice(0, 6);
+        const rawFiles = Array.from(selectedFiles || []);
+        imagesInput.value = '';
         if (!rawFiles.length) return;
+        const remaining = PUBLISH_MEDIA_LIMITS.MAX_IMAGES - (isEditMode ? 0 : imageFiles.length);
+        if (remaining <= 0) {
+            showToast(t('post.max_9_images'), 'warning');
+            return;
+        }
+        const toAdd = rawFiles.slice(0, remaining);
+        if (rawFiles.length > toAdd.length) showToast(t('post.max_9_images'), 'warning');
+        const previousFiles = imageFiles;
         const generation = ++previewGeneration;
         if (!previewPending) resumeDisabled = submitBtn.disabled;
         previewPending = true; submitBtn.disabled = true;
         try {
             const files = [];
-            for (const file of rawFiles) {
+            for (const file of toAdd) {
                 try { await validateImageFile(file); files.push(file); }
                 catch (_) {
                     if (generation === previewGeneration && submissionScope.isCurrent()) showToast(t('common.operation_failed'), 'warning');
@@ -496,15 +515,12 @@ export function createPublishView(currentUser, onBackCallback, onSuccessCallback
                 if (generation !== previewGeneration || !submissionScope.isCurrent()) return;
             }
             if (!files.length) return;
-            releasePreviews(); imageFiles = files; imagesPreview.replaceChildren();
-            for (const [index, file] of files.entries()) {
-                const url = URL.createObjectURL(file); previewUrls.add(url);
-                imagesPreview.appendChild(_createImagePreviewWrapper(url, index));
-            }
-            updateCoverMark(imagesPreview); setupImageDragSort(imagesPreview, imageFiles, { isCurrent: () => submissionScope?.isCurrent(), focusEmpty: () => { if (submissionScope?.isCurrent() && imagesInput.isConnected) imagesInput.focus({ preventScroll: true }); } });
+            imageFiles = isEditMode ? files : [...imageFiles, ...files];
+            renderSelectedFiles();
         } catch (_) {
             if (generation === previewGeneration && submissionScope.isCurrent()) {
-                releasePreviews(); imageFiles = []; imagesPreview.replaceChildren();
+                imageFiles = previousFiles;
+                try { renderSelectedFiles(); } catch (_) { imagesPreview.replaceChildren(); }
                 showToast(t('common.operation_failed'), 'warning');
             }
         } finally {
@@ -514,8 +530,34 @@ export function createPublishView(currentUser, onBackCallback, onSuccessCallback
             }
         }
     };
+    imagesInput.onchange = (e) => { void addImageFiles(e.target.files); };
 
-    inputJson.onchange = (e) => { jsonFile = e.target.files[0]; };
+    const jsonHint = container.querySelector("#json-file-hint");
+    const clearJsonSelection = () => {
+        jsonFile = null;
+        if (inputJson) inputJson.value = '';
+        if (jsonHint) { jsonHint.textContent = ''; jsonHint.style.display = "none"; }
+    };
+    const selectJsonFile = (file) => {
+        if (!file) return false;
+        if (!/\.json$/i.test(file.name || '')) {
+            clearJsonSelection();
+            showToast(t('publish.json_required'), 'warning');
+            return false;
+        }
+        if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > PUBLISH_MEDIA_LIMITS.WORKFLOW_JSON_MAX_BYTES) {
+            clearJsonSelection();
+            showToast(t('publish.json_size_limit', { max: PUBLISH_MEDIA_LIMITS.WORKFLOW_JSON_MAX_BYTES / (1024 * 1024) }), 'warning');
+            return false;
+        }
+        jsonFile = file;
+        if (jsonHint) {
+            jsonHint.textContent = t('publish.selected_json_file', { name: file.name });
+            jsonHint.style.display = "inline";
+        }
+        return true;
+    };
+    inputJson.onchange = (e) => { selectJsonFile(e.target.files?.[0]); };
 
     // 🎨 原创勾选框逻辑：工具/应用类型强制确认弹窗
     const isOriginalCheckbox = container.querySelector("#is-original-checkbox");
@@ -599,6 +641,18 @@ export function createPublishView(currentUser, onBackCallback, onSuccessCallback
     const submitBtn = container.querySelector("#btn-submit-publish");
     submissionScope = createPublishSubmissionScope(container, submitBtn, currentUser?.account, { retainOnSidebarCollapse: true });
     submissionScope.addCleanup(() => { ++previewGeneration; releasePreviews(); imageFiles = []; jsonFile = null; imagesPreview.replaceChildren(); });
+    submissionScope.addCleanup(bindPublishDropZone(container, [
+        {
+            accept: file => publishFileKind(file) === 'image',
+            canAccept: () => submissionScope?.isCurrent() && boxCover.style.display !== 'none' && !imagesInput.disabled && !submitBtn.disabled && !previewPending,
+            onFiles: files => { void addImageFiles(files); },
+        },
+        {
+            accept: file => publishFileKind(file) === 'json',
+            canAccept: () => submissionScope?.isCurrent() && boxJson.style.display !== 'none' && !inputJson.disabled && !submitBtn.disabled,
+            onFiles: files => selectJsonFile(files[0]),
+        },
+    ], submissionScope.confirmationSignal));
     submitBtn.onclick = () => previewPending ? undefined : handlePublishSubmit({
         submissionScope,
         container, currentUser, isEditMode, editItemData, 

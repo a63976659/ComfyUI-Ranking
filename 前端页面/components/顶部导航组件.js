@@ -15,6 +15,8 @@ import { uploadFile } from "../market/发布内容_提交引擎.js";  // 🖼️
 
 // 🚀 新增：消息轮询定时器
 let messagePollingTimer = null;
+let chatPollingTimer = null;
+let pollingRefreshHandler = null;
 let pollingGeneration = 0;
 let isPollingActive = false;  // 🔧 P3优化：防止重复启动轮询
 
@@ -324,7 +326,7 @@ export function createTopNav() {
     };
 }
 
-// 🚀 新增：启动消息定时轮询
+// 🚀 新增：启动消息定时轮询（通知与私信未读分开节奏；私信更快并驱动新消息提示音）
 function startMessagePolling(currentUser, bellBtn, chatEntryBtn) {
     if (!CACHE.MESSAGE_POLL.ENABLED || isPollingActive) return;
     stopMessagePolling();
@@ -333,20 +335,51 @@ function startMessagePolling(currentUser, bellBtn, chatEntryBtn) {
     const sessionMatches = captureRequestSession();
     const current = () => isPollingActive && generation === pollingGeneration
         && sessionMatches() && _navInstance?.dom?.contains(bellBtn) && bellBtn.isConnected && chatEntryBtn.isConnected;
-    const poll = async () => {
+    let notificationInFlight = false, chatInFlight = false;
+    const pollNotifications = async () => {
         if (!current()) {
             if (generation === pollingGeneration) stopMessagePolling();
             return;
         }
-        // 轮询属于后台读取：低优先级排队，避免挤占前台交互的并发额度
-        await Promise.allSettled([
-            loadUnreadCount(currentUser, bellBtn, { priority: 'low' }),
-            loadChatUnreadCount(currentUser, chatEntryBtn, { priority: 'low' })
-        ]);
-        if (current()) messagePollingTimer = setTimeout(poll, CACHE.MESSAGE_POLL.INTERVAL);
+        if (notificationInFlight) return;
+        notificationInFlight = true;
+        try {
+            // 通知轮询属于后台读取：低优先级排队，标签页隐藏时跳过本轮网络读取
+            if (!document.hidden) await loadUnreadCount(currentUser, bellBtn, { priority: 'low' });
+        } finally { notificationInFlight = false; }
+        if (current()) messagePollingTimer = setTimeout(pollNotifications, CACHE.MESSAGE_POLL.INTERVAL);
         else if (generation === pollingGeneration) stopMessagePolling();
     };
-    messagePollingTimer = setTimeout(poll, CACHE.MESSAGE_POLL.INTERVAL);
+    const pollChat = async () => {
+        if (!current()) {
+            if (generation === pollingGeneration) stopMessagePolling();
+            return;
+        }
+        if (chatInFlight) return;
+        chatInFlight = true;
+        try {
+            // 私信未读轮询驱动红点与新消息提示音：normal 优先级，后台标签页也保持检查
+            await loadChatUnreadCount(currentUser, chatEntryBtn, { priority: 'normal' });
+        } finally { chatInFlight = false; }
+        if (current()) chatPollingTimer = setTimeout(pollChat, CACHE.MESSAGE_POLL.CHAT_UNREAD_INTERVAL || CACHE.MESSAGE_POLL.INTERVAL);
+        else if (generation === pollingGeneration) stopMessagePolling();
+    };
+    const refreshOnReturn = () => {
+        if (document.hidden || !current()) return;
+        if (!notificationInFlight) {
+            clearTimeout(messagePollingTimer); messagePollingTimer = null;
+            void pollNotifications();
+        }
+        if (!chatInFlight) {
+            clearTimeout(chatPollingTimer); chatPollingTimer = null;
+            void pollChat();
+        }
+    };
+    pollingRefreshHandler = refreshOnReturn;
+    document.addEventListener('visibilitychange', pollingRefreshHandler);
+    window.addEventListener('focus', pollingRefreshHandler);
+    messagePollingTimer = setTimeout(pollNotifications, CACHE.MESSAGE_POLL.INTERVAL);
+    chatPollingTimer = setTimeout(pollChat, CACHE.MESSAGE_POLL.CHAT_UNREAD_INTERVAL || CACHE.MESSAGE_POLL.INTERVAL);
 }
 
 // 🚀 新增：停止消息定时轮询
@@ -357,5 +390,14 @@ function stopMessagePolling() {
         clearTimeout(messagePollingTimer);
         messagePollingTimer = null;
         console.log('📨 消息轮询已停止');
+    }
+    if (chatPollingTimer) {
+        clearTimeout(chatPollingTimer);
+        chatPollingTimer = null;
+    }
+    if (pollingRefreshHandler) {
+        document.removeEventListener('visibilitychange', pollingRefreshHandler);
+        window.removeEventListener('focus', pollingRefreshHandler);
+        pollingRefreshHandler = null;
     }
 }

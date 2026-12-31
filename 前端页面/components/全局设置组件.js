@@ -147,6 +147,15 @@ export function createSettingsView() {
                 <button type="button" role="switch" id="switch-sound-effects" aria-labelledby="label-sound-effects" aria-describedby="desc-sound-effects" class="setting-switch ${settings.enableSoundEffects ? 'active' : ''}"></button>
             </div>
 
+            <!-- 设置项：私信提示音 -->
+            <div class="setting-item">
+                <div class="ranking-settings__copy" >
+                    <div class="ranking-settings__label" id="label-message-sound" >${t('settings.message_sound')}</div>
+                    <div class="ranking-settings__description" id="desc-message-sound" >${t('settings.message_sound_desc')}</div>
+                </div>
+                <button type="button" role="switch" id="switch-message-sound" aria-labelledby="label-message-sound" aria-describedby="desc-message-sound" class="setting-switch ${settings.enableMessageSound !== false ? 'active' : ''}"></button>
+            </div>
+
             <!-- 分类：数据与缓存 -->
             <h2 class="ranking-settings__heading-cache">
                 ${t('settings.data_cache')}
@@ -326,6 +335,7 @@ export function createSettingsView() {
     _bindSwitchHandler("#switch-creator-banner", "showCreatorBanner", "settings.creator_banner", "✅");
     _bindSwitchHandler("#switch-animations",     "enableAnimations",  "settings.animations",     "✨");
     _bindSwitchHandler("#switch-sound-effects",  "enableSoundEffects", "settings.sound",         "🔊");
+    _bindSwitchHandler("#switch-message-sound",  "enableMessageSound", "settings.message_sound", "🔔");
 
     // ⏱️ 滑条+输入框联动：缓存刷新间隔
     const inputCacheExpire = container.querySelector("#input-cache-expire");
