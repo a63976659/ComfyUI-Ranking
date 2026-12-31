@@ -12,7 +12,7 @@ const validAverage = value => typeof value === "number" && Number.isFinite(value
 let ratingSequence = 0;
 
 export function isValidRatingResponse(response, score) {
-    return response?.status === "success" && validAverage(response.rating_avg)
+    return response?.status === "success" && response?.success !== false && validAverage(response.rating_avg)
         && validCount(response.rating_count) && validScore(response.user_score)
         && response.user_score === score && !!response.rating_dist
         && typeof response.rating_dist === "object" && !Array.isArray(response.rating_dist)
@@ -111,10 +111,12 @@ export function createRatingStars({ ratingData = {}, currentUser = null, authorA
             average = response.rating_avg; count = response.rating_count; ownScore = response.user_score;
             confirmedAverage = average; confirmedCount = count;
             showToast(t('rating.submit_success'), "success");
-        } catch (_) {
+        } catch (error) {
             if (!current()) return;
             ({ average, count, ownScore } = original);
-            showToast(t('rating.submit_failed'), "error");
+            showToast(t(error?.status === 429
+                ? (error?.code === 'request_body_busy' && error?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                : 'rating.submit_failed'), "error");
         } finally {
             if (!current()) return;
             processing = false; preview = 0; render(); hideTooltip();

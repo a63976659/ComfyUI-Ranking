@@ -61,7 +61,7 @@ export async function recordView(apiMethod, contentId, cachePrefix, onSuccess = 
     try {
         const res = await apiMethod(contentId);
         DEBUG && console.warn('浏览量记录收到响应');
-        if (res.status === "success") {
+        if (res?.status === "success" && res.success !== false) {
             // 成功后记录时间戳和成功状态
             _viewRecordCache[cacheKey] = { time: now, success: true };
             if (onSuccess) onSuccess(res);
@@ -169,7 +169,7 @@ async function _handleToggleAction(apiMethod, contentId, buttonEl, countEl, curr
     try {
         const res = await apiMethod(contentId);
         if (!current()) return null;
-        if (res?.status !== "success" || !Number.isSafeInteger(res[countField]) || res[countField] < 0
+        if (res?.status !== "success" || res?.success === false || !Number.isSafeInteger(res[countField]) || res[countField] < 0
             || (res.action !== activeAction && res.action !== inactiveAction)) throw new Error();
         const count = res[countField];
         if (countEl) countEl.textContent = count;
@@ -178,8 +178,12 @@ async function _handleToggleAction(apiMethod, contentId, buttonEl, countEl, curr
         if (active) showToast(t(activeToastKey), "success");
         if (buttonEl) buttonEl.setAttribute("aria-pressed", String(active));
         return res;
-    } catch (_) {
-        if (current()) showToast(t('task.operation_failed'), "error");
+    } catch (error) {
+        if (current()) {
+            showToast(t(error?.status === 429
+                ? (error?.code === 'request_body_busy' && error?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                : 'task.operation_failed'), "error");
+        }
         return null;
     } finally {
         pending.delete(actionKey);

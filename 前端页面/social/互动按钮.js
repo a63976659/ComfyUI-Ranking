@@ -45,7 +45,7 @@ export function setupToggleButton(btnElement, initialState, initialCount, active
             const response = await apiCallback(state.active);
             if (!isCurrent()) return;
             // undefined 兼容原有 void 回调；当前业务回调返回云端 envelope。
-            if (response !== undefined && (response?.status !== "success" || !validCount(response.new_count))) {
+            if (response !== undefined && (response?.status !== "success" || response?.success === false || !validCount(response.new_count))) {
                 if (response?.status === "cancelled") {
                     state.active = oldActive;
                     state.count = oldCount;
@@ -54,11 +54,13 @@ export function setupToggleButton(btnElement, initialState, initialCount, active
                 throw new Error("Invalid interaction response");
             }
             if (response !== undefined && Object.hasOwn(response, "new_count")) state.count = response.new_count;
-        } catch {
+        } catch (error) {
             if (!isCurrent()) return;
             state.active = oldActive;
             state.count = oldCount;
-            showToast(t("common.operation_failed"), "error");
+            showToast(t(error?.status === 429
+                ? (error?.code === "request_body_busy" && error?.requestBodyRejected === true ? "feedback.request_busy" : "feedback.operation_rate_limited")
+                : "common.operation_failed"), "error");
         } finally {
             if (isCurrent()) {
                 state.processing = false;

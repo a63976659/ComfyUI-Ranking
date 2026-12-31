@@ -166,18 +166,24 @@ export const PUBLISH_MEDIA_LIMITS = Object.freeze({
 });
 
 // 上传前处理预算；浏览器解码本身仍由宿主管理。
+// 像素/边长上限覆盖 108MP 手机与相机照片、超长截图，仍为有界解码；
+// 输入上限覆盖 ComfyUI 嵌入工作流的超大 PNG（元数据可达数十 MiB）。
 export const IMAGE_PROCESS = {
     HEADER_BYTES: 256 * 1024,
-    MAX_INPUT_BYTES: 50 * 1024 * 1024,
-    MAX_PIXELS: 40 * 1024 * 1024,
-    MAX_SOURCE_EDGE: 16384,
+    MAX_INPUT_BYTES: 200 * 1024 * 1024,
+    MAX_PIXELS: 128 * 1024 * 1024,
+    MAX_SOURCE_EDGE: 32768,
     MAX_OUTPUT_EDGE: 4096,
     MAX_OUTPUT_BYTES: 5 * 1024 * 1024,
     TIMEOUT: 15000,
     MIN_QUALITY: 0.3,
     QUALITY_STEP: 0.1,
     AVATAR_MAX_BYTES: 2 * 1024 * 1024,
-    AVATAR_SIZE: 512
+    AVATAR_SIZE: 512,
+    // GIF 在资源/任务/横幅中原样上传，须落在云端 GIF 预算（16000 边长 / 4000 万像素 / 50MiB 文件）内。
+    GIF_MAX_EDGE: 16000,
+    GIF_MAX_PIXELS: 40_000_000,
+    GIF_MAX_BYTES: 50 * 1024 * 1024
 };
 
 // ==========================================
@@ -277,7 +283,8 @@ export const CACHE = {
 
     // 🚀 新增：消息轮询配置
     MESSAGE_POLL: {
-        INTERVAL: 30 * 1000,     // 轮询间隔：30秒
+        INTERVAL: 30 * 1000,     // 顶部导航未读轮询间隔：30秒
+        CHAT_INTERVAL: 10 * 1000, // 聊天面板打开时的轮询间隔：10秒
         ENABLED: true             // 是否启用定时检查
     }
 };
@@ -671,6 +678,25 @@ export function invalidateCachedProfiles(accounts) {
     }
 }
 
+export function invalidateAllCachedProfiles(storage = null) {
+    profileCacheStates.clear();
+    profileCacheDefault = { readable: false };
+    for (const pending of _pendingProfileRequests.values()) {
+        clearTimeout(pending.timer);
+        pending.listeners.clear();
+    }
+    _pendingProfileRequests.clear();
+    try {
+        storage = storage || localStorage;
+        const keys = [];
+        for (let i = 0; i < storage.length; i++) {
+            const key = storage.key(i);
+            if (key && key.startsWith(PROFILE_CACHE_PREFIX)) keys.push(key);
+        }
+        keys.forEach(key => storage.removeItem(key));
+    } catch {}
+}
+
 const _pendingProfileRequests = new Map();  // 每账号共享请求与全部订阅者
 const PENDING_TIMEOUT = 30000;  // 挂起请求超时清理时间（毫秒）
 let nextAvatarRenderId = 0;
@@ -874,7 +900,7 @@ export function getProfileWithSWR(account, apiFn, onUpdate) {
         Promise.resolve().then(() => apiFn(account)).then(res => {
             // 超时后的旧结果不能覆盖新请求，也不能重新写入旧资料。
             if (_pendingProfileRequests.get(account) !== entry || !isCurrent()) return;
-            if (res?.status && res.status !== 'success') return;
+            if ((res?.status && res.status !== 'success') || res?.success === false) return;
             const data = res && Object.hasOwn(res, 'data') ? res.data : res;
             if (!_validProfile(data)) return;
             const profile = _publicProfile(data);

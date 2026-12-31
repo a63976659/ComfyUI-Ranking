@@ -33,6 +33,7 @@ import {
     createSkeleton,
     setCache,
     lazyLoadImages,
+    prefetchLazyImages,
     renderListLoadError,
     getListRefreshFailureMessage
 } from "../components/性能优化工具.js";
@@ -136,7 +137,21 @@ const ownedRenderGetters = new WeakMap();
 const expiredRenderToken = Symbol();
 const getPaginationState = (tab, sort) => paginationStore.get(tab, sort);
 
+// 渲染完成后空闲分片预热尚未进入视口的封面；视图切换或重新渲染时取消旧调度。
+const coverPrefetchCancels = new WeakMap();
+function stopCoverPrefetch(area) {
+    const cancel = coverPrefetchCancels.get(area);
+    coverPrefetchCancels.delete(area);
+    cancel?.();
+}
+function startCoverPrefetch(area, isCurrent) {
+    stopCoverPrefetch(area);
+    const cancel = prefetchLazyImages(area, { isCurrent });
+    if (typeof cancel === 'function') coverPrefetchCancels.set(area, cancel);
+}
+
 export function disposeSidebarContent(contentArea) {
+    stopCoverPrefetch(contentArea);
     stopViewportAnimations(contentArea);
     try { paginationStore.stopLoaders(); }
     catch { console.warn('Sidebar pagination cleanup failed'); }
@@ -163,7 +178,8 @@ export async function loadSidebarContent({
     getRenderToken,
     force = false,
     expandItemId = null,  // 新增：要自动展开的卡片ID
-    isNavigationCurrent = () => true
+    isNavigationCurrent = () => true,
+    captureNavigation = null
 }) {
     if (renderToken !== getRenderToken()) return;
     const previousGetter = ownedRenderGetters.get(getRenderToken);
@@ -173,6 +189,16 @@ export async function loadSidebarContent({
     getRenderToken = () => contentReadOwners.get(contentArea) === readOwner ? getHostRenderToken() : expiredRenderToken;
     ownedRenderGetters.set(getRenderToken, { area: contentArea, getHost: getHostRenderToken });
     const canNavigate = () => renderToken === getRenderToken() && isNavigationCurrent();
+    const navigationCurrentAtStart = isNavigationCurrent();
+    const canCommitListRead = () => renderToken === getRenderToken()
+        && (!navigationCurrentAtStart || isNavigationCurrent());
+    const canStartListRead = () => renderToken === getRenderToken() && (captureNavigation?.() ?? isNavigationCurrent)();
+    const captureReadCurrent = () => {
+        const current = captureNavigation?.() ?? isNavigationCurrent;
+        const currentAtStart = current();
+        return () => renderToken === getRenderToken()
+            && (!currentAtStart || current());
+    };
     // 新榜单取得视图所有权时停止所有旧分页器，保留各榜单已加载数据。
     paginationStore.stopLoaders();
 
@@ -183,9 +209,12 @@ export async function loadSidebarContent({
         prompts: { loadModule: getPromptsView, factory: 'createPromptsView', errorKey: 'feedback.load_prompts_failed' },
     };
     if (Object.hasOwn(domainViews, tab)) {
-        await mountSidebarDomainView({ contentArea, currentUser, keyword, getViewOptions: force === true
-            ? () => ({ ...getViewOptions?.(), force: true }) : getViewOptions, renderToken, getRenderToken,
-            ...domainViews[tab] });
+        await mountSidebarDomainView({ contentArea, currentUser, keyword, getViewOptions: () => ({
+            ...getViewOptions?.(),
+            isReadCurrent: canStartListRead,
+            captureReadCurrent,
+            ...(force === true ? { force: true } : {})
+        }), isMountCurrent: canCommitListRead, renderToken, getRenderToken, ...domainViews[tab] });
         return;
     }
 
@@ -194,7 +223,7 @@ export async function loadSidebarContent({
     const pageSize = tab === "creators" ? CREATORS_PAGE_SIZE : PAGE_SIZE;
     const isCreatorSearching = tab === "creators" && !!keyword;
     const sameCreatorSearchData = isCreatorSearching && state.isSearchResult &&
-        state.searchKeyword === keyword && Array.isArray(state.allData) && state.allData.length > 0
+        state.searchKeyword === keyword && Array.isArray(state.allData)
         ? state.allData
         : null;
 
@@ -287,6 +316,8 @@ export async function loadSidebarContent({
 
         // 对新渲染的图片启用懒加载
         lazyLoadImages(contentArea, "img:not(.lazy-loaded):not(.lazy-loading)");
+        // 空闲时预热后续卡片的封面，滚动到视口时直接命中本地缓存
+        startCoverPrefetch(contentArea, canNavigate);
 
         // 🔔 自动展开目标卡片（如果有）
         if (targetCard && !append) {
@@ -318,7 +349,7 @@ export async function loadSidebarContent({
                     const scoped = _applySearchScope(state.allData);
                     renderBatch(scoped.slice(0, pageSize), false);
                     if (scoped.length > pageSize) {
-                        _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken);
+                        _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken, canStartListRead);
                     }
                 } catch (_) {
                     if (canNavigate()) showToast(t('notif.load_item_failed'), "error");
@@ -332,7 +363,7 @@ export async function loadSidebarContent({
 
     // ========== 分页加载更多函数 ==========
     const loadMoreData = async (page, size, { isCurrent = () => true } = {}) => {
-        if (!isCurrent()) return [];
+        if (!isCurrent() || !canStartListRead()) return [];
         // 计算要显示的数据范围
         const start = (page - 1) * size;
         const end = start + size;
@@ -374,7 +405,7 @@ export async function loadSidebarContent({
 
         // 如果有更多数据，启动分页加载器
         if (scopedData.length > pageSize) {
-            _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken);
+            _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken, canStartListRead);
         }
 
         // 【新增】Tab 切换后台静默刷新 —— 仅缓存过期时触发
@@ -388,16 +419,20 @@ export async function loadSidebarContent({
                 const savedSort = sort;
 
                 // 防竞态检查1：回调开始执行时验证
-                if (savedToken !== getRenderToken()) return;
+                if (!canCommitListRead()) return;
+                const readCurrent = captureReadCurrent();
+                if (!readCurrent()) return;
 
                 const isReadCurrent = captureCacheWrite(cacheKey);
                 try {
-                    const rawData = await fetchSidebarList({ tab: savedTab, sort: savedSort, background: true });
-                    if (savedToken !== getRenderToken() || !isReadCurrent()) return;
+                    const rawData = await fetchSidebarList({
+                        tab: savedTab, sort: savedSort, background: true, isResponseCurrent: readCurrent
+                    });
+                    if (!readCurrent() || !isReadCurrent()) return;
                     const newData = proxyImages(rawData);
 
                     // 防竞态检查2：网络请求完成后再次验证
-                    if (savedToken !== getRenderToken()) return;
+                    if (!readCurrent()) return;
 
                     // 🛡️ 空响应防护：云端返回空列表时不回写缓存、也不清屏重渲染。
                     // 本分支由「缓存过期」触发，是切 Tab 时最常走到的路径，若不拦，
@@ -428,7 +463,7 @@ export async function loadSidebarContent({
                         renderBatch(scopedNewData.slice(0, pageSize), false);
 
                         if (scopedNewData.length > pageSize) {
-                            _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, savedTab, savedToken, getRenderToken);
+                            _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, savedTab, savedToken, getRenderToken, canStartListRead);
                         }
                     } else {
                         // 关键字段无变化 → 无需重渲染。但 newData 才是刚从云端取回的权威数据，
@@ -440,7 +475,7 @@ export async function loadSidebarContent({
                         saveSidebarResponse(savedTab, cacheKey, newData, rawData);
                     }
                 } catch (err) {
-                    if (savedToken !== getRenderToken()) return;
+                    if (!readCurrent()) return;
                     console.warn(`⚠️ ${savedTab}_${savedSort} 后台刷新失败`);
                 }
             }, 0);
@@ -470,7 +505,7 @@ export async function loadSidebarContent({
 
             // 启动分页加载器
             if (scopedSorted.length > pageSize) {
-                _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken);
+                _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken, canStartListRead);
             }
 
             // 存入当前排序的缓存（📴 创作者数据同样持久化到 localStorage，保证重启后离线可展示）
@@ -512,7 +547,7 @@ export async function loadSidebarContent({
             if (!rankedPreview || scopedInstant.length > 0 || expandItemId) {
                 renderBatch(scopedInstant.slice(0, pageSize), false);
                 if (scopedInstant.length > pageSize) {
-                    _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken);
+                    _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken, canStartListRead);
                 }
                 renderedInstant = true;
             }
@@ -530,16 +565,18 @@ export async function loadSidebarContent({
     // ========== 从网络加载数据 ==========
     try {
         const isReadCurrent = captureCacheWrite(cacheKey);
-        const rawData = await fetchSidebarList({ tab, sort, keyword, force,
-            ...(needsRankRefresh && !force ? { background: true } : {}) });
-        if (renderToken !== getRenderToken()) return;
+        const rawData = await fetchSidebarList({
+            tab, sort, keyword, force, isResponseCurrent: canCommitListRead,
+            ...(needsRankRefresh && !force ? { background: true } : {})
+        });
+        if (!canCommitListRead()) return;
         if (!isReadCurrent()) {
             const error = new Error();
             error.name = "ListCacheChangedError";
             throw error;
         }
         const realData = proxyImages(rawData);
-        if (renderToken !== getRenderToken()) return;
+        if (!canCommitListRead()) return;
         if (tab === 'creators') {
             state.isSearchResult = !!keyword;
             state.searchKeyword = keyword || '';
@@ -584,20 +621,21 @@ export async function loadSidebarContent({
 
         // 启动分页加载器
         if (scopedReal.length > pageSize) {
-            _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken);
+            _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken, canStartListRead);
         }
 
     } catch (error) {
         // 🔍 防竞态：本次加载已被更新的加载取代（切Tab、换排序、继续输入关键词）时直接退出。
         // renderBatch 内部本来就有这道守卫，但它之外的降级分支会直接写 contentArea.innerHTML
         // 并弹提示，缺少守卫会让过期结果覆盖掉新内容
-        if (renderToken !== getRenderToken()) {
+        if (!canCommitListRead()) {
             console.warn(`⏹️ ${tab}_${sort} 请求已过期，忽略本次失败`);
             return;
         }
         const retry = () => loadSidebarContent({
             tab, sort, keyword, contentArea, currentUser, renderToken, getRenderToken,
-            force: true, expandItemId, isNavigationCurrent
+            force, expandItemId, captureNavigation,
+            isNavigationCurrent: captureNavigation?.() ?? isNavigationCurrent
         });
         if (error?.name === "ListCacheChangedError") {
             if (renderedInstant) {
@@ -616,11 +654,11 @@ export async function loadSidebarContent({
         console.error("数据加载失败");
 
         // 🚀 缓存先行场景：首屏已经用本地数据上屏，网络失败时保持当前画面即可，不再走下面的
-        // 降级分支（否则会把同一批数据重渲染一遍、重播卡片动画）。与上方后台静默刷新失败一致：
-        // 只记录日志，不额外打扰用户
+        // 降级分支（否则会把同一批数据重渲染一遍、重播卡片动画）。未确认上限缓存的自动后台
+        // 复核同样静默；仅主动强刷和普通前台预览失败需要反馈。
         if (renderedInstant) {
             console.warn(`📴 ${tab}_${sort} 网络刷新失败，保持已渲染的本地数据`);
-            if (force || rankedPreview) showToast(getListRefreshFailureMessage(error, t), 'warning');
+            if (force || (rankedPreview && !needsRankRefresh)) showToast(getListRefreshFailureMessage(error, t), 'warning');
             return;
         }
 
@@ -672,7 +710,7 @@ export async function loadSidebarContent({
 
                 // 启动分页加载器
                 if (scopedFallback.length > pageSize) {
-                    _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken);
+                    _setupPaginationLoader(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken, canStartListRead);
                 }
 
                 const message = keyword

@@ -20,7 +20,7 @@ export function processImageCore(file, options = {}) {
     if (!Number.isFinite(file?.size) || file.size < 0 || file.size > IMAGE_PROCESS.MAX_INPUT_BYTES) {
         return Promise.reject(new Error('Invalid image size'));
     }
-    return validateImageFile(file, { signal: options.signal }).then(() => new Promise((resolve, reject) => {
+    return validateImageFile(file, { signal: options.signal }).then(detected => new Promise((resolve, reject) => {
         let img, url, canvas, timer, settled = false;
         const signal = options.signal;
         const abort = () => finish(Object.assign(new Error('Image processing aborted'), { name: 'AbortError' }));
@@ -47,8 +47,8 @@ export function processImageCore(file, options = {}) {
                         throw new Error('Image dimensions exceed budget');
                     }
                     const cap = options.maxFileSize || IMAGE_PROCESS.MAX_OUTPUT_BYTES;
-                    if (options.skipIfSmallJpeg && file.type === 'image/jpeg' && file.size <= cap
-                        && Math.max(width, height) <= IMAGE_PROCESS.MAX_OUTPUT_EDGE) { finish(null, file); return; }
+                    if (options.skipIfSmallJpeg && detected.type === 'image/jpeg' && /\.(jpe?g)$/i.test(file.name || '')
+                        && file.size <= cap && Math.max(width, height) <= IMAGE_PROCESS.MAX_OUTPUT_EDGE) { finish(null, file); return; }
                     let sourceX = 0, sourceY = 0, sourceW = width, sourceH = height;
                     if (options.cropToSquare) {
                         sourceW = sourceH = Math.min(width, height);

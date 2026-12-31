@@ -39,10 +39,15 @@ export const getSidebarResponseCacheSource = data => sidebarResponseSources.get(
 const itemTypes = Object.freeze({ tools: 'tool', skills: 'skill', apps: 'app', recommends: 'recommend' });
 
 // 只读取与校验，不提交视图状态或缓存；提交时由调用方核查界面代次。
-export async function fetchSidebarList({ tab, sort, keyword = '', force = false, background = false }) {
-    const options = background
-        ? { noCache: true, timeout: API.BACKGROUND_TIMEOUT, retries: API.BACKGROUND_RETRIES }
-        : (force ? { noCache: true } : {});
+export async function fetchSidebarList({
+    tab, sort, keyword = '', force = false, background = false, isResponseCurrent = () => true
+}) {
+    const options = {
+        ...(background
+            ? { noCache: true, timeout: API.BACKGROUND_TIMEOUT, retries: API.BACKGROUND_RETRIES }
+            : (force ? { noCache: true } : {})),
+        isResponseCurrent
+    };
     const endpoint = Object.hasOwn(itemTypes, tab) ? "/api/items" : keyword ? "/api/creators/search" : "/api/creators";
     const isCurrent = captureCacheWrite(`api_${endpoint}`);
     let response;

@@ -60,7 +60,7 @@ async function control(action, body, signal, timeout = SKILL_INSTALL.CONTROL_TIM
         });
         if (response.status === 404 || response.status === 405) throw failure('local_update_required');
         const value = await readLocalJSON(response, controller, SKILL_INSTALL.RESPONSE_MAX_BYTES);
-        if (!response.ok || !object(value) || value.status !== 'success' || !(value.installed === false
+        if (!response.ok || !object(value) || value.status !== 'success' || value.success === false || !(value.installed === false
                 || action === 'status' && value.phase === 'complete' && value.installed === true)
                 || Object.hasOwn(value, 'error') || Object.hasOwn(value, 'error_code')) {
             throw failure(object(value) && typeof value.error_code === 'string' ? value.error_code : 'invalid_metadata');
@@ -148,14 +148,14 @@ export function chooseSkillDirectory(scope) {
 }
 
 function confirmed(result, version) {
-    return object(result) && result.status === 'success' && result.phase === 'complete'
+    return object(result) && result.status === 'success' && result.success !== false && result.phase === 'complete'
         && result.installed === true && (!Object.hasOwn(result, 'outcomeUnknown') || result.outcomeUnknown === false)
         && result.installed_version === version
         && !Object.hasOwn(result, 'error') && !Object.hasOwn(result, 'error_code');
 }
 
 function validReady(result, plan, target) {
-    return object(result) && result.status === 'success' && result.phase === 'ready'
+    return object(result) && result.status === 'success' && result.success !== false && result.phase === 'ready'
         && result.installed === false && (!Object.hasOwn(result, 'outcomeUnknown') || result.outcomeUnknown === false)
         && !Object.hasOwn(result, 'error') && !Object.hasOwn(result, 'error_code') && versionId(result.installed_version)
         && describeInstallSource(result.repository) !== null

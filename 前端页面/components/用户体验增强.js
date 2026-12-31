@@ -265,7 +265,7 @@ export function initKeyboardShortcuts() {}
 
 
 // ==========================================
-// 🎨 P2-4: 暗色主题适配
+// 🎨 P2-4: 主题适配
 // ==========================================
 // 特点：
 //   - CSS 变量统一管理
@@ -275,20 +275,20 @@ export function initKeyboardShortcuts() {}
 export const THEME_COLORS = {
     // 背景色
     bgPrimary: 'var(--comfy-input-bg, #2b2b2b)',
-    bgSecondary: 'var(--comfy-menu-bg)',
-    bgTertiary: '#161616',
+    bgSecondary: 'var(--comfy-menu-bg, #202020)',
+    bgTertiary: 'var(--comfy-menu-bg, #161616)',
     bgOverlay: 'rgba(0, 0, 0, 0.6)',
     
     // 边框
-    border: '#444',
-    borderLight: '#555',
-    borderDark: '#333',
+    border: 'var(--border-color, #444)',
+    borderLight: 'var(--border-color, #555)',
+    borderDark: 'var(--border-color, #333)',
     
     // 文字
-    textPrimary: '#fff',
-    textSecondary: '#ccc',
-    textMuted: '#888',
-    textDisabled: '#666',
+    textPrimary: 'var(--fg-color, #fff)',
+    textSecondary: 'var(--descrip-text, #ccc)',
+    textMuted: 'var(--descrip-text, #888)',
+    textDisabled: 'var(--descrip-text, #666)',
     
     // 强调色
     accent: '#4CAF50',
@@ -302,8 +302,8 @@ export const THEME_COLORS = {
     info: '#2196F3',
     
     // 交互
-    hoverBg: 'rgba(255, 255, 255, 0.05)',
-    activeBg: 'rgba(255, 255, 255, 0.1)',
+    hoverBg: 'rgba(127, 127, 127, 0.08)',
+    activeBg: 'rgba(127, 127, 127, 0.16)',
     
     // 阴影
     shadowSm: '0 2px 8px rgba(0, 0, 0, 0.3)',
@@ -337,9 +337,8 @@ export function injectThemeVariables() {
         ${cssVars}
     }
     
-    /* 暗色主题基础样式 */
+    /* 主题基础样式（跟随宿主深浅色） */
     .comfy-ranking-root {
-        color-scheme: dark;
         background: var(--cr-bg-secondary);
         color: var(--cr-text-primary);
     }

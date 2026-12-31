@@ -39,12 +39,16 @@ export async function showResourceDeleteDialog({ itemData, currentUser, isCurren
                 try {
                     const result = await api.deleteItem(itemId);
                     if (!scope.isCurrent()) return false;
-                    if (result?.status !== 'success') {
+                    if (result?.status !== 'success' || result.success === false) {
                         showToast(t('item.delete_failed_retry'), 'error'); return false;
                     }
                     return true;
-                } catch (_) {
-                    if (scope.isCurrent()) showToast(t('item.delete_request_failed'), 'error');
+                } catch (error) {
+                    if (scope.isCurrent()) {
+                        showToast(t(error?.status === 429
+                            ? (error?.code === 'request_body_busy' && error?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                            : 'item.delete_request_failed'), 'error');
+                    }
                     return false;
                 }
             }

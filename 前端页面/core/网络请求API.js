@@ -15,4 +15,4 @@
 
 export { request, captureRequestSession, requestCancelManager, invalidateRelatedCache, requestSSE } from './网络请求_基础设施.js';
 export { proxyImages, unproxyImages } from './网络请求_图片代理.js';
-export { api } from './网络请求_业务API.js';
+export { api, createTipRequestId } from './网络请求_业务API.js';

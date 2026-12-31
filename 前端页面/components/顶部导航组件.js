@@ -9,6 +9,7 @@ import { setUser, updateUser, initUserState } from "../core/状态管理.js";
 import { readUserSession, sessionProfile } from "../core/用户会话存储.js";
 import { API, CACHE, PLACEHOLDERS } from "../core/全局配置.js";
 import { t } from "./用户体验增强.js";  // 🌐 多语言支持
+import { crIcon } from "./图标组件.js";
 import { createTopBanner } from "./顶部广告组件.js";
 import { uploadFile } from "../market/发布内容_提交引擎.js";  // 🖼️ 带压缩管线的统一上传包装器
 
@@ -53,7 +54,7 @@ export function createTopNav() {
     const settingsBtn = document.createElement("button");
     settingsBtn.type = "button";
     settingsBtn.className = "top-nav__icon";
-    settingsBtn.textContent = "⚙️";
+    settingsBtn.innerHTML = crIcon("settings", 16);
     settingsBtn.title = t('nav.settings');
     settingsBtn.setAttribute("aria-label", t('nav.settings'));
     settingsBtn.onclick = (e) => {
@@ -76,14 +77,14 @@ export function createTopNav() {
     const chatEntryBtn = document.createElement("button");
     chatEntryBtn.type = "button";
     chatEntryBtn.className = "top-nav__icon";
-    chatEntryBtn.innerHTML = `✉️<span id="chat-unread-badge" class="top-nav__badge" style="display:none">0</span>`;
+    chatEntryBtn.innerHTML = `${crIcon("mail", 16)}<span id="chat-unread-badge" class="top-nav__badge" style="display:none">0</span>`;
     chatEntryBtn.title = t('social.chat');
     chatEntryBtn.setAttribute("aria-label", t('social.chat'));
 
     const bellBtn = document.createElement("button");
     bellBtn.type = "button";
     bellBtn.className = "top-nav__icon";
-    bellBtn.innerHTML = `🔔<span id="unread-badge" class="top-nav__badge" style="display:none">0</span>`;
+    bellBtn.innerHTML = `${crIcon("bell", 16)}<span id="unread-badge" class="top-nav__badge" style="display:none">0</span>`;
     bellBtn.title = t('social.notifications');
     bellBtn.setAttribute("aria-label", t('social.notifications'));
 
@@ -174,7 +175,7 @@ export function createTopNav() {
             // 🚀 新增：停止轮询
             stopMessagePolling();
             
-            userActionBtn.innerHTML = `🔑 ${t('nav.login')}`;
+            userActionBtn.innerHTML = `${crIcon("key", 14)} ${t('nav.login')}`;
             userActionBtn.dataset.authenticated = "false";
             userActionBtn.title = t('nav.login');
             userActionBtn.setAttribute("aria-label", t('nav.login'));
@@ -187,11 +188,12 @@ export function createTopNav() {
                     const originalSession = captureRequestSession();
                     const current = () => context.isCurrent() && userHeader.isConnected
                         && _navInstance?.dom === userHeader && originalSession();
+                    let registrationCompleted = false;
                     if (!current()) return;
                     try {
                         if (formData.type === 'reset') {
                             const reset = await api.resetPassword(formData);
-                            if (reset?.status !== 'success') throw new Error('Unconfirmed reset');
+                            if (reset?.status !== 'success' || reset.success === false) throw new Error('Unconfirmed reset');
                             if (!current()) return;
                             showToast(t('auth.password_reset_success'), 'success');
                             window.dispatchEvent(new CustomEvent('comfy-route-back')); updateUserButtonState(); return;
@@ -203,13 +205,14 @@ export function createTopNav() {
                         if (isRegister) {
                             const registration = { ...formData }; delete registration.avatarFile; delete registration.avatarDataUrl;
                             const registered = await api.register(registration);
-                            if (registered?.status !== 'success') throw new Error('Unconfirmed registration');
+                            if (registered?.status !== 'success' || registered.success === false) throw new Error('Unconfirmed registration');
                             if (!current()) return;
+                            registrationCompleted = true;
                         }
                         const remember = isRegister || formData.remember === true;
                         const result = await api.login(account, formData.password, remember);
                         if (!current()) return;
-                        if (result?.status !== 'success' || typeof result.token !== 'string' || !result.token
+                        if (result?.status !== 'success' || result.success === false || typeof result.token !== 'string' || !result.token
                             || (result.account && result.account !== account)) throw new Error('Invalid login response');
                         currentUser = setUser({ account, name: result.name || formData.name || account, avatar: result.avatar }, result.token, remember);
                         const authenticatedSession = captureRequestSession();
@@ -228,29 +231,52 @@ export function createTopNav() {
                         try {
                             const profile = await api.getUserProfile(account, { timeout: API.BACKGROUND_TIMEOUT,
                                 retries: API.BACKGROUND_RETRIES, componentId: `login-profile-${account}` });
-                            if (profile?.status === 'success') applyProfile(profile.data);
+                            if (profile?.status === 'success' && profile.success !== false) applyProfile(profile.data);
                         } catch (_) {}
                         if (!sameLogin() || !pendingAvatarFile) return;
+                        let avatarUploaded = false;
                         try {
                             const avatar = await uploadFile(pendingAvatarFile, 'avatar', { isCurrent: sameLogin, silent: true });
                             if (!sameLogin()) return;
                             if (!avatar) { showToast(t('auth.avatar_set_failed'), 'warning'); return; }
+                            avatarUploaded = true;
                             const updated = await api.updateUserProfile(account, { avatarDataUrl: avatar });
                             if (!sameLogin()) return;
-                            if (updated?.status === 'success') applyProfile(updated.data);
-                            else showToast(t('auth.avatar_set_failed'), 'warning');
-                        } catch (_) { if (sameLogin()) showToast(t('auth.avatar_set_failed'), 'warning'); }
+                            if (updated?.status !== 'success' || updated.success === false
+                                || !updated.data || typeof updated.data !== 'object' || Array.isArray(updated.data)
+                                || updated.data.account !== account) throw new Error('Unconfirmed avatar profile save');
+                            applyProfile(updated.data);
+                        } catch (error) {
+                            if (!sameLogin()) return;
+                            const requestBodyBusy = error?.status === 429
+                                && error?.code === 'request_body_busy' && error?.requestBodyRejected === true;
+                            if (requestBodyBusy) {
+                                showToast(t('feedback.request_busy'), avatarUploaded ? 'warning' : 'error');
+                                return;
+                            }
+                            if (error?.status === 429) {
+                                showToast(t(avatarUploaded ? 'auth.avatar_save_rate_limited' : 'publish.upload_rate_limited'), avatarUploaded ? 'warning' : 'error');
+                                return;
+                            }
+                            showToast(t(avatarUploaded ? 'auth.avatar_save_unconfirmed' : 'auth.avatar_set_failed'), 'warning');
+                        }
                     } catch (error) {
                         if (current()) {
                             let messageKey = 'common.error';
+                            const requestBodyBusy = error?.status === 429
+                                && error?.code === 'request_body_busy' && error?.requestBodyRejected === true;
                             if (formData.type === 'login') {
                                 messageKey = 'auth.login_failed';
-                                if (error?.status === 401 || error?.status === 404) messageKey = 'auth.login_credentials_invalid';
+                                if (requestBodyBusy) messageKey = 'feedback.request_busy';
+                                else if (error?.status === 401 || error?.status === 404) messageKey = 'auth.login_credentials_invalid';
                                 else if (error?.status === 429) messageKey = 'auth.login_rate_limited';
                                 else if (error?.status === 422) messageKey = 'auth.login_input_invalid';
-                                else if (error?.status >= 500) messageKey = 'auth.login_service_unavailable';
+                                else if (Number.isInteger(error?.status) && error.status >= 500) messageKey = 'auth.login_service_unavailable';
                                 else if (error?.code === 'network_timeout') messageKey = 'auth.login_timeout';
                                 else if (error?.code === 'network_unavailable' || error?.name === 'CloudUnavailableError') messageKey = 'common.network_error_retry';
+                            } else if (error?.status === 429) {
+                                messageKey = registrationCompleted ? 'auth.registered_login_rate_limited'
+                                    : requestBodyBusy ? 'feedback.request_busy' : 'feedback.operation_rate_limited';
                             }
                             showToast(t(messageKey), 'error'); updateUserButtonState();
                         }
@@ -312,7 +338,11 @@ function startMessagePolling(currentUser, bellBtn, chatEntryBtn) {
             if (generation === pollingGeneration) stopMessagePolling();
             return;
         }
-        await Promise.allSettled([loadUnreadCount(currentUser, bellBtn), loadChatUnreadCount(currentUser, chatEntryBtn)]);
+        // 轮询属于后台读取：低优先级排队，避免挤占前台交互的并发额度
+        await Promise.allSettled([
+            loadUnreadCount(currentUser, bellBtn, { priority: 'low' }),
+            loadChatUnreadCount(currentUser, chatEntryBtn, { priority: 'low' })
+        ]);
         if (current()) messagePollingTimer = setTimeout(poll, CACHE.MESSAGE_POLL.INTERVAL);
         else if (generation === pollingGeneration) stopMessagePolling();
     };

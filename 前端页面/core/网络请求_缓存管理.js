@@ -9,7 +9,7 @@
 //   - 性能优化工具.js (重导出缓存函数，保持向后兼容)
 // ==========================================
 
-import { API, CACHE, getSidebarListCacheKey, invalidateCachedProfiles } from "./全局配置.js";
+import { API, CACHE, getSidebarListCacheKey, invalidateCachedProfiles, invalidateAllCachedProfiles } from "./全局配置.js";
 
 // ==========================================
 // 📦 缓存底层实现
@@ -571,6 +571,7 @@ export function clearAllCache() {
     
     try {
         const storage = localStorage;
+        invalidateAllCachedProfiles(storage);
         const keysToRemove = [];
         for (let i = 0; i < storage.length; i++) {
             const key = storage.key(i);
@@ -581,6 +582,7 @@ export function clearAllCache() {
         keysToRemove.forEach(k => storage.removeItem(k));
         return true;
     } catch {
+        invalidateAllCachedProfiles();
         return false;
     }
 }

@@ -12,6 +12,7 @@
 import { removeCache, getCacheWithMeta } from "../components/性能优化工具.js";
 import { API, CACHE } from "./全局配置.js";
 import { beginLocalPerformanceSample } from "./本机性能统计.js";
+import { readLocalJSON } from "./本机请求读取.js";
 import { eventBus, EVENTS, logoutAndClearUserData, isOnline, isCloudReachable, markCloudDown, markCloudUp } from "./状态管理.js";
 import { CACHE_CONFIG, CACHE_INVALIDATION_MAP, invalidateRelatedCache, _getCacheTTL, getCache, setCache, isPrivateApiGet, captureCacheWrite, captureCacheSource } from "./网络请求_缓存管理.js";
 import { unproxyImages } from "./网络请求_图片代理.js";
@@ -37,6 +38,10 @@ const pendingRequests = new Map();
 const cacheReadOwners = new Map();
 const pendingRequestGuards = new WeakMap();
 const responseCacheSources = new WeakMap();
+
+function isEmptyListResponse(value) {
+    return Array.isArray(value?.data) && value.data.length === 0;
+}
 
 function _cachedResponse(value, source) {
     if (value && typeof value === 'object') responseCacheSources.set(value, { source });
@@ -153,6 +158,13 @@ function createReadUnavailableError() {
     return error;
 }
 
+function createRequestCancelledError() {
+    const error = new Error(t('feedback.request_cancelled'));
+    error.name = 'RequestCancelledError';
+    error.isCancelled = true;
+    return error;
+}
+
 function handleAuthExpired(failedToken) {
     // 竞态防护：若用户在 401 返回前已重新登录（存储中的 Token 已更换），
     // 不清理新凭证；失败请求未携带 Token 时 401 与登录态无关，同样不打扰
@@ -246,12 +258,18 @@ const requestCancelManager = {
 };
 
 // 🚀 P3优化：请求队列管理（限制并发数）
+// 优先级：后台补新（本地已有缓存兜底）排到队尾，前台交互优先拿并发额度
+const REQUEST_PRIORITY_RANK = { urgent: 0, normal: 1, low: 2 };
+function normalizeRequestPriority(priority) {
+    return Object.hasOwn(REQUEST_PRIORITY_RANK, priority) ? priority : 'normal';
+}
+
 const requestQueue = {
     maxConcurrent: 6,  // 浏览器同域名默认限制 6 个并发
     running: 0,
-    pending: [],
+    pending: [],  // [{ priority, run }]
     
-    async add(fn, signal) {
+    async add(fn, signal, priority = 'normal') {
         signal.throwIfAborted();
         // 如果还有槽位，直接执行
         if (this.running < this.maxConcurrent) {
@@ -265,9 +283,10 @@ const requestQueue = {
         }
         
         // 否则加入队列等待
+        const entry = { priority: normalizeRequestPriority(priority), run: null };
         return new Promise((resolve, reject) => {
             const onAbort = () => {
-                const index = this.pending.indexOf(run);
+                const index = this.pending.indexOf(entry);
                 if (index !== -1) this.pending.splice(index, 1);
                 reject(signal.reason);
             };
@@ -280,20 +299,27 @@ const requestQueue = {
                     reject(e);
                 }
             };
-            this.pending.push(run);
+            entry.run = run;
+            this.pending.push(entry);
             signal.addEventListener('abort', onAbort, { once: true });
         });
     },
     
     _processNext() {
-        if (this.pending.length > 0 && this.running < this.maxConcurrent) {
-            const next = this.pending.shift();
-            this.running++;
-            next().finally(() => {
-                this.running--;
-                this._processNext();
-            });
+        if (this.pending.length === 0 || this.running >= this.maxConcurrent) return;
+        // 同优先级按入队顺序（稳定）
+        let bestIndex = 0;
+        for (let i = 1; i < this.pending.length; i++) {
+            if (REQUEST_PRIORITY_RANK[this.pending[i].priority] < REQUEST_PRIORITY_RANK[this.pending[bestIndex].priority]) {
+                bestIndex = i;
+            }
         }
+        const entry = this.pending.splice(bestIndex, 1)[0];
+        this.running++;
+        entry.run().finally(() => {
+            this.running--;
+            this._processNext();
+        });
     },
     
     getStats() {
@@ -303,8 +329,17 @@ const requestQueue = {
 
 async function request(endpoint, options = {}) {
     const sample = beginLocalPerformanceSample(endpoint, options.method || 'GET');
-    try { return await performRequest(endpoint, options, sample); }
-    finally { sample?.finish(); }
+    const isResponseCurrent = options.isResponseCurrent ?? (() => true);
+    const validResponseQualification = typeof isResponseCurrent === 'function';
+    try {
+        if (!validResponseQualification) throw new TypeError('Invalid response qualification');
+        const response = await performRequest(endpoint, options, sample);
+        if (!isResponseCurrent()) throw createRequestCancelledError();
+        return response;
+    } catch (error) {
+        if (validResponseQualification && !isResponseCurrent()) throw createRequestCancelledError();
+        throw error;
+    } finally { sample?.finish(); }
 }
 
 async function performRequest(endpoint, options = {}, sample = null) {
@@ -317,8 +352,10 @@ async function performRequest(endpoint, options = {}, sample = null) {
     if (options.noStore) options = { ...options, noCache: true, cache: "no-store" };
     const url = `${BASE_URL}${endpoint}`;
     const method = (options.method || "GET").toUpperCase();
+    const isResponseCurrent = options.isResponseCurrent ?? (() => true);
     const validateResponse = method === "GET" ? options.validateResponse ?? null : null;
     if (validateResponse !== null && typeof validateResponse !== "function") throw new TypeError("Invalid response validator");
+    const cachePolicy = { allowEmptyCache: options.cacheEmpty !== false, useCacheBudget: false };
     const headers = { ...options.headers };
     if (!(options.body instanceof FormData)) { headers["Content-Type"] = "application/json"; }
     const token = _safeGetAuthToken();
@@ -378,7 +415,7 @@ async function performRequest(endpoint, options = {}, sample = null) {
             try { validateResponse(cached); }
             catch { source?.discard(); cached = null; }
         }
-        if (cached) {
+        if (cached && (cachePolicy.allowEmptyCache || !isEmptyListResponse(cached))) {
             const proxyFn = await getProxyImages();
             sample?.cacheHit();
             return _cachedResponse(proxyFn(cached), source);
@@ -413,39 +450,7 @@ async function performRequest(endpoint, options = {}, sample = null) {
         throw createReadUnavailableError();
     }
     
-    // ⚡ P1性能优化：请求去重（相同GET请求只发一次）
-    if (trackPendingRequest) {
-        const pending = pendingRequests.get(cacheKey);
-        const guard = pendingRequestGuards.get(pending);
-        if (pending && guard?.isCurrent() && guard.validateResponse === validateResponse && cacheReadOwners.get(cacheKey) === pending) {
-            sample?.discard();
-            return pending;
-        }
-    }
-
-    // 只有准备联网时才读取验证器，普通 GET 复用已校验的正文。
-    const conditionalRead = method === "GET" && !options.noStore && options.credentials !== "include"
-        && !Object.keys(headers).some(name => name.toLowerCase() === "authorization")
-        && API.PUBLIC_CONDITIONAL_GET_PATHS.includes(endpoint.split(/[?#]/)[0]);
-    const conditionalMeta = conditionalRead
-        ? (options.noCache ? readValidatedCacheMeta() : fallbackMeta)
-        : null;
-    if (conditionalRead) {
-        for (const name of Object.keys(headers)) if (name.toLowerCase() === "if-none-match") delete headers[name];
-        if (conditionalMeta?.found && conditionalMeta.etag) headers["If-None-Match"] = conditionalMeta.etag;
-    }
-    
-    const fetchOptions = { ...options, method, headers };
-    delete fetchOptions.validateResponse;
-    
-    // 🚀 核心修改：在将 body 转为 JSON 字符串发送前，执行无情剥离！
-    if (options.body && !(options.body instanceof FormData) && typeof options.body !== "string") {
-        fetchOptions.body = JSON.stringify(unproxyImages(options.body));
-    } else if (options.body instanceof FormData) {
-        fetchOptions.body = options.body;
-    }
-
-    // 🚀 P1优化：重试与超时预算
+    // ⚡ P1优化：重试与超时预算
     // 🔧 修复：重试次数/间隔此前硬编码在本文件（2 / 1000），使 全局配置.js 的
     // API.MAX_RETRIES、API.RETRY_DELAY 成为死配置，现统一读取配置中心
     // 🐢 弱网预算分级：列表/搜索类 GET 有本地缓存兜底，失败上限适当收紧，
@@ -468,14 +473,65 @@ async function performRequest(endpoint, options = {}, sample = null) {
     // 不会把搜索类已经收紧过的 10s 预算又放宽回去。
     // noCache 请求不参与：调用方明确要权威新数据（余额、安装前的资源详情、广告配置），
     // 把它的超时砍短会把「慢但能成功」变成「快速失败」，违背调用方意图
-    const useCacheBudget = method === "GET" && !options.noCache && fallbackMeta.found;
-    if (useCacheBudget) {
-        defaultTimeout = Math.min(defaultTimeout, API.BACKGROUND_TIMEOUT);
-        defaultRetries = Math.min(defaultRetries, API.BACKGROUND_RETRIES);
+    const useCacheBudget = method === "GET" && !options.noCache && fallbackMeta.found
+        && (cachePolicy.allowEmptyCache || !isEmptyListResponse(fallbackMeta.value));
+    cachePolicy.useCacheBudget = useCacheBudget;
+
+    // ⚡ P1性能优化：请求去重（相同GET请求只发一次）
+    if (trackPendingRequest) {
+        const pending = pendingRequests.get(cacheKey);
+        const guard = pendingRequestGuards.get(pending);
+        if (guard?.isCurrent() && guard.validateResponse === validateResponse
+            && cacheReadOwners.get(cacheKey) === pending) {
+            if (isResponseCurrent()) guard.responseConsumers.add(isResponseCurrent);
+            if (guard.hasCurrentResponseConsumer()) {
+                if (cachePolicy.allowEmptyCache) guard.cachePolicy.allowEmptyCache = true;
+                guard.cachePolicy.useCacheBudget &&= useCacheBudget;
+                sample?.discard();
+            }
+            return pending;
+        }
     }
-    const requestTimeout = options.timeout || defaultTimeout;
-    const maxRetries = options.retries ?? defaultRetries;
+
+    const responseConsumers = new Set([isResponseCurrent]);
+    const hasCurrentResponseConsumer = () => {
+        if (method !== 'GET') return true;
+        for (const isCurrent of responseConsumers) if (isCurrent()) return true;
+        return false;
+    };
+    const assertResponseCurrent = () => {
+        if (!hasCurrentResponseConsumer()) throw createRequestCancelledError();
+    };
+
+    // 只有准备联网时才读取验证器，普通 GET 复用已校验的正文。
+    const conditionalRead = method === "GET" && !options.noStore && options.credentials !== "include"
+        && !Object.keys(headers).some(name => name.toLowerCase() === "authorization")
+        && API.PUBLIC_CONDITIONAL_GET_PATHS.includes(endpoint.split(/[?#]/)[0]);
+    const conditionalMeta = conditionalRead
+        ? (options.noCache ? readValidatedCacheMeta() : fallbackMeta)
+        : null;
+    if (conditionalRead) {
+        for (const name of Object.keys(headers)) if (name.toLowerCase() === "if-none-match") delete headers[name];
+        if (conditionalMeta?.found && conditionalMeta.etag) headers["If-None-Match"] = conditionalMeta.etag;
+    }
+    
+    const fetchOptions = { ...options, method, headers };
+    delete fetchOptions.validateResponse;
+    delete fetchOptions.cacheEmpty;
+    delete fetchOptions.isResponseCurrent;
+    delete fetchOptions.priority;
+    
+    // 🚀 核心修改：在将 body 转为 JSON 字符串发送前，执行无情剥离！
+    if (options.body && !(options.body instanceof FormData) && typeof options.body !== "string") {
+        fetchOptions.body = JSON.stringify(unproxyImages(options.body));
+    } else if (options.body instanceof FormData) {
+        fetchOptions.body = options.body;
+    }
+
     const retryDelay = options.retryDelay ?? API.RETRY_DELAY;  // 指数退避基数
+    const currentMaxRetries = () => options.retries
+        ?? (cachePolicy.useCacheBudget ? Math.min(defaultRetries, API.BACKGROUND_RETRIES) : defaultRetries);
+    assertResponseCurrent();
     
     // ⚡ P1性能优化：封装请求 Promise（支持去重 + 重试）
     if (privateEntry) activePrivateReads.add(privateEntry);
@@ -485,7 +541,9 @@ async function performRequest(endpoint, options = {}, sample = null) {
         // 5xx 不置位：服务端已经应答说明云端可达，若也打冷却会让一个坏接口把全站 GET 拖下水
         let networkLevelFailure = false;
         
-        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        for (let attempt = 0; attempt <= currentMaxRetries(); attempt++) {
+            const maxRetries = currentMaxRetries();
+            assertResponseCurrent();
             assertReadSession();
             // 🚀 P1优化：指数退避延迟
             if (attempt > 0) {
@@ -500,6 +558,7 @@ async function performRequest(endpoint, options = {}, sample = null) {
                 console.log(`🔄 请求重试 (${attempt}/${maxRetries})...`);
                 await new Promise(r => setTimeout(r, delay));
             }
+            assertResponseCurrent();
                     
             // 🚀 P4优化：使用请求取消管理器（支持超时 + 组件级取消）
             const controller = requestCancelManager.create(componentId);
@@ -508,24 +567,49 @@ async function performRequest(endpoint, options = {}, sample = null) {
             let timeoutId = null;
             let timedOut = false;
             let fetchStartedOnline = false;
+            let fetchStartedAt = null;
             let transportFailed = false;
-            const onTimeout = () => { timedOut = true; controller.abort(); };
+            const foregroundTimeout = options.timeout || defaultTimeout;
+            const requestTimeout = options.timeout
+                || (cachePolicy.useCacheBudget ? Math.min(defaultTimeout, API.BACKGROUND_TIMEOUT) : defaultTimeout);
+            const onTimeout = () => {
+                if (!cachePolicy.useCacheBudget) {
+                    const remaining = foregroundTimeout - (fetchStartedAt === null ? 0 : Date.now() - fetchStartedAt);
+                    if (remaining > 0) {
+                        timeoutId = setTimeout(onTimeout, remaining);
+                        return;
+                    }
+                }
+                timedOut = true;
+                controller.abort();
+            };
+            const startedWithCacheBudget = cachePolicy.useCacheBudget;
             // 已有缓存时排队也计入预算，避免被无缓存的慢请求无限拖住。
-            if (useCacheBudget) timeoutId = setTimeout(onTimeout, requestTimeout);
+            if (startedWithCacheBudget) timeoutId = setTimeout(onTimeout, requestTimeout);
                     
             try {
+                // 本地已有缓存兜底的后台补新（useCacheBudget）降为 low，让前台交互先拿到并发额度
+                const queuePriority = normalizeRequestPriority(options.priority
+                    ?? (cachePolicy.useCacheBudget ? 'low' : 'normal'));
                 const result = await requestQueue.add(async () => {
-                    if (!useCacheBudget) timeoutId = setTimeout(onTimeout, requestTimeout);
+                    fetchStartedAt = Date.now();
+                    if (!startedWithCacheBudget || !cachePolicy.useCacheBudget) {
+                        clearTimeout(timeoutId);
+                        timeoutId = setTimeout(onTimeout, options.timeout
+                            || (cachePolicy.useCacheBudget ? Math.min(defaultTimeout, API.BACKGROUND_TIMEOUT) : defaultTimeout));
+                    }
                     // 请求可能在云端故障被另一个并发请求确认前进入队列；出队发出 fetch
                     // 前复查共享状态，避免队列继续逐个访问已知不可达的 HF endpoint。
                     if (method === "GET" && (!isOnline() || !isCloudReachable())) {
                         throw createReadUnavailableError();
                     }
+                    assertResponseCurrent();
                     assertReadSession();
                     fetchStartedOnline = isOnline();
                     try {
                         if (isRequestCacheCurrent) isCacheWriteCurrent = captureCacheWrite(cacheKey);
                         let response = await fetch(url, currentFetchOptions);
+                        assertResponseCurrent();
                         let validatedData;
                         if (response.status === 304 && conditionalRead) {
                             const currentMeta = getCacheWithMeta(cacheKey, true);
@@ -542,6 +626,7 @@ async function performRequest(endpoint, options = {}, sample = null) {
                                 if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
                                 isCacheWriteCurrent = captureCacheWrite(cacheKey);
                                 response = await fetch(url, { ...currentFetchOptions, headers: fullHeaders, cache: "no-store" });
+                                assertResponseCurrent();
                                 if (response.status === 304) throw new SyntaxError('Unexpected not-modified response');
                             }
                         }
@@ -564,11 +649,16 @@ async function performRequest(endpoint, options = {}, sample = null) {
                         transportFailed = error instanceof TypeError;
                         throw error;
                     }
-                }, controller.signal);
+                }, controller.signal, queuePriority);
                 clearTimeout(timeoutId);
                 requestCancelManager.remove(componentId, controller);
+                try { assertResponseCurrent(); } catch (error) {
+                    controller.abort();
+                    throw error;
+                }
                 const { response } = result;
                 let responseData = result.data;
+                assertResponseCurrent();
                 assertReadSession();
 
                 if (!response.ok && !result.validated) {
@@ -577,19 +667,17 @@ async function performRequest(endpoint, options = {}, sample = null) {
                     
                     // 🚀 P1优化：4xx 错误不重试，5xx 错误可重试
                     if (response.status >= 400 && response.status < 500) {
-                        if (response.status === 401) {
-                            // 🔧 修复：清除失效凭证并提示重新登录（原实现仅广播事件，无人清理）；
-                            // 传入本请求实际使用的 Token 做竞态比对，避免误清重新登录后签发的新凭证。
+                        const authExpired = response.status === 401
+                            && endpoint !== "/api/users/login" && handleAuthExpired(token);
+                        if (authExpired) {
                             // 仅当确认凭证确实失效后才广播登出事件（导航停止轮询并重置登录态），
                             // 迟到的旧 401 或匿名请求的 401 不再误触发登录态重置。
-                            // 登录接口的 401 语义是「密码错误」而非凭证失效，不走全局清理，
-                            // 避免与登录表单自身的错误提示重复叠加
-                            if (endpoint !== "/api/users/login" && handleAuthExpired(token)) {
-                                window.dispatchEvent(new CustomEvent('comfy-ranking-auth-expired'));
-                            }
+                            // 登录接口的 401 语义是「密码错误」而非凭证失效，不走全局清理。
+                            window.dispatchEvent(new CustomEvent('comfy-ranking-auth-expired'));
                         }
                         const error = withRequestDiagnostic(new Error(errorMsg), response, responseData);
                         error.status = response.status;
+                        if (authExpired) error.authExpired = true;
                         if (typeof responseData.detail === "string" && /^[a-z][a-z0-9_]{0,79}$/.test(responseData.detail)) error.code = responseData.detail;
                         if (result.bodyConfirmed && Object.hasOwn(API.REQUEST_BODY_ERRORS, error.code)
                                 && API.REQUEST_BODY_ERRORS[error.code].status === error.status) {
@@ -634,12 +722,18 @@ async function performRequest(endpoint, options = {}, sample = null) {
                 }
 
                 // 🚀 P1优化：精确清除相关缓存（替代暴力清空）
-                if (["POST", "PUT", "DELETE"].includes(method) && responseData?.status === "success") {
+                if (["POST", "PUT", "DELETE"].includes(method) && responseData?.status === "success" && responseData.success !== false) {
                     invalidateRelatedCache(endpoint, method);
                 }
 
+                // 入口数据挂载代理
+                const proxyFn3 = await getProxyImages();
+                assertResponseCurrent();
+                assertReadSession();
+
                 // ⚡ P1性能优化：GET 请求结果缓存
-                if (method === "GET" && !options.noStore && isCacheWriteCurrent() && cacheReadOwners.get(cacheKey) === requestPromise) {
+                if (method === "GET" && !options.noStore && (cachePolicy.allowEmptyCache || !isEmptyListResponse(responseData))
+                    && isCacheWriteCurrent() && cacheReadOwners.get(cacheKey) === requestPromise) {
                     const ttl = _getCacheTTL(endpoint);
                     if (ttl > 0) {
                         // 创作者列表不持久化到 localStorage，避免空间不足
@@ -649,9 +743,6 @@ async function performRequest(endpoint, options = {}, sample = null) {
                     }
                 }
 
-                // 入口数据挂载代理
-                const proxyFn3 = await getProxyImages();
-                assertReadSession();
                 responseData = proxyFn3(responseData);
                 if (responseData && typeof responseData === "object") {
                     responseCacheSources.delete(responseData);
@@ -663,17 +754,20 @@ async function performRequest(endpoint, options = {}, sample = null) {
                 // 🔍 失败/超时同样摘除 controller：成功路径在上方已 remove，这里不补的话，
                 // 取消分组里会堆积已失效的 controller，使 cancelAll 的在途计数虚高
                 requestCancelManager.remove(componentId, controller);
+                if (!hasCurrentResponseConsumer()) {
+                    controller.abort();
+                    throw createRequestCancelledError();
+                }
                 assertReadSession();
+                if (error.isCancelled) throw error;
+                assertResponseCurrent();
 
                 // 🔍 主动撤销（组件级取消）与超时都表现为 AbortError，但语义完全相反：
                 // 超时该重试；主动撤销是调用方明确表示「这次结果我不要了」，绝不能重试，
                 // 否则会白烧一轮超时预算（搜索场景下用户每敲一次键都可能触发一次撤销）。
                 // 直接抛出而不走循环后的「过期缓存兜底」，避免把作废请求的结果上屏
                 if (error.name === 'AbortError' && !timedOut) {
-                    const cancelErr = new Error(t('feedback.request_cancelled'));
-                    cancelErr.name = 'RequestCancelledError';
-                    cancelErr.isCancelled = true;
-                    throw cancelErr;
+                    throw createRequestCancelledError();
                 }
 
                 // 队列等待期间已有并发请求确证网络不可达：该请求尚未发出 fetch，
@@ -711,8 +805,8 @@ async function performRequest(endpoint, options = {}, sample = null) {
                     // 多等一轮只多花约 1 秒，却能挡住偶发抖动误伤 60 秒）；
                     // 未配重试时（后台补新短预算，界面已用缓存上屏）误判零代价，立即定论。
                     // 超时则可能是 HF Space 冷启动（慢但能成功），不在此定论，耗尽后由下方统一处理
-                    if (cloudTransportFailure && !isTimeout && (attempt >= 1 || maxRetries === 0)) markCloudDown(endpoint);
-                    if (attempt < maxRetries) continue;  // 重试
+                    if (cloudTransportFailure && !isTimeout && (attempt >= 1 || currentMaxRetries() === 0)) markCloudDown(endpoint);
+                    if (attempt < currentMaxRetries()) continue;  // 重试
                     break;  // 重试耗尽 → 跳到过期缓存兜底
                 }
                 
@@ -724,6 +818,8 @@ async function performRequest(endpoint, options = {}, sample = null) {
             }
         }
         
+        assertResponseCurrent();
+
         // ☁️ 所有尝试都因网络层原因失败（超时耗尽重试也走这里）→ 打上冷却，
         // 接下来 API.CLOUD_DOWN_COOLDOWN 内的 GET 全部就地走缓存，不再重复等待
         if (networkLevelFailure && lastError?.code !== 'network_offline') markCloudDown(endpoint);
@@ -735,6 +831,7 @@ async function performRequest(endpoint, options = {}, sample = null) {
                 console.warn('📴 网络请求失败，回退到本地缓存');
                 const source = captureCacheSource(cacheKey);
                 const proxyFn4 = await getProxyImages();
+                assertResponseCurrent();
                 sample?.cacheHit();
                 return _cachedResponse(proxyFn4(fallback.value), source);  // 返回过期缓存数据
             }
@@ -755,7 +852,10 @@ async function performRequest(endpoint, options = {}, sample = null) {
     // 记录进行中的请求
     if (trackPendingRequest) {
         pendingRequests.set(cacheKey, requestPromise);
-        pendingRequestGuards.set(requestPromise, { isCurrent: isRequestCacheCurrent, validateResponse });
+        pendingRequestGuards.set(requestPromise, {
+            isCurrent: isRequestCacheCurrent, validateResponse, cachePolicy,
+            responseConsumers, hasCurrentResponseConsumer
+        });
     }
     
     // 确保请求完成后清除去重记录
@@ -821,6 +921,20 @@ export async function requestSSE(endpoint, body, onProgress, options = {}) {
             // 仅当流式路由明确不存在/不接受该方法时，调用方可安全回退到旧端点。
             // 网络错误、超时和服务端错误都可能发生在操作已开始后，不可自动重发。
             error.fallbackSafe = response.status === 404 || response.status === 405;
+            if (!error.fallbackSafe) {
+                error.outcomeUnknown = true;
+                if (response.status >= 400 && response.status < 500) {
+                    try {
+                        const data = await readLocalJSON(response, controller, API.LOCAL_CACHE_RESPONSE_MAX_BYTES);
+                        withRequestDiagnostic(error, response, data);
+                        if (data && typeof data === 'object' && !Array.isArray(data)
+                            && typeof data.error_code === 'string' && data.error_code.trim()) {
+                            error.error_code = data.error_code;
+                            error.outcomeUnknown = false;
+                        }
+                    } catch (_) {}
+                }
+            }
             throw error;
         }
 

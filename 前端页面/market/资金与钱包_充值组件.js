@@ -189,7 +189,7 @@ export async function openRechargeModal(currentUser, onBalanceChange) {
                 method: 'POST', body: { account, amount: points }, retries: 0
             });
             if (!scope.isCurrent()) return;
-            if (order?.status !== 'success' || typeof order.order_id !== 'string' || !/^PAY_[a-zA-Z0-9_-]{1,128}$/.test(order.order_id)
+            if (order?.status !== 'success' || order.success === false || typeof order.order_id !== 'string' || !/^PAY_[a-zA-Z0-9_-]{1,128}$/.test(order.order_id)
                 || typeof order.qr_code !== 'string' || order.qr_code.length > 4096) throw new Error('invalid order');
             const { createPaymentQRCode } = await import("./支付二维码工具.js");
             if (!scope.isCurrent()) return;
@@ -227,8 +227,12 @@ export async function openRechargeModal(currentUser, onBalanceChange) {
             pollingTimer = setTimeout(poll, UI.RECHARGE_POLL_INTERVAL);
         } catch (error) {
             if (!scope.isCurrent()) return;
+            const requestBodyBusy = error?.status === 429
+                && error?.code === 'request_body_busy' && error?.requestBodyRejected === true;
             const rejected = (error.requestBodyRejected === true || [400, 401, 403, 404, 422, 429].includes(error.status));
-            qrLoading.textContent = t(rejected ? 'wallet.recharge.order_failed' : 'wallet.recharge.order_uncertain');
+            qrLoading.textContent = t(requestBodyBusy ? 'feedback.request_busy'
+                : error?.status === 429 ? 'wallet.recharge.order_rate_limited'
+                : rejected ? 'wallet.recharge.order_failed' : 'wallet.recharge.order_uncertain');
             if (rejected) {
                 submitting = false;
                 _setButtonLoading(btnCreateOrder, false, t('wallet.recharge.processing'), t('wallet.recharge.get_qr'));

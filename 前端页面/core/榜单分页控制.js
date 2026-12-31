@@ -6,7 +6,7 @@ import { t } from "../components/用户体验增强.js";
 // ==========================================
 // 📜 设置分页加载器
 // ==========================================
-export function setupSidebarPagination(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken) {
+export function setupSidebarPagination(contentArea, state, pageSize, loadMoreData, keyword, tab, renderToken, getRenderToken, isReadCurrent = () => true) {
     if (renderToken !== getRenderToken()) return;
     // 安全清理旧分页器，防止状态残留和重复事件监听
     if (state.loader) {
@@ -23,7 +23,7 @@ export function setupSidebarPagination(contentArea, state, pageSize, loadMoreDat
         // 添加手动加载按钮作为 fallback
         let nextPage = 2;
         let stopped = false;
-        const isCurrent = () => !stopped && renderToken === getRenderToken();
+        const isCurrent = () => !stopped && renderToken === getRenderToken() && isReadCurrent();
         const loadMoreBtn = document.createElement('button');
         loadMoreBtn.textContent = t('task.load_more');
         loadMoreBtn.className = 'sidebar-status-more';
@@ -83,6 +83,10 @@ export function setupSidebarPagination(contentArea, state, pageSize, loadMoreDat
             const isCurrent = () => renderToken === getRenderToken() &&
                 state.loader === loader && isLoaderCurrent();
             if (!isCurrent()) return [];
+            if (!isReadCurrent()) {
+                loader.invalidate();
+                return [];
+            }
             const totalCount = getTotalDataCount();
 
             // 如果已显示完所有数据，返回空数组停止加载

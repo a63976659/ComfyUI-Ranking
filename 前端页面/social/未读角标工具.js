@@ -26,11 +26,11 @@ export function validUnreadCount(value) {
     return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-export async function loadUnreadCount(currentUser, bellBtn) {
+export async function loadUnreadCount(currentUser, bellBtn, options = {}) {
     const update = createUnreadBadgeUpdate(bellBtn, '#unread-badge', currentUser?.account);
     if (!currentUser?.account || !bellBtn?.querySelector("#unread-badge")) return;
     try {
-        const res = await api.getUnreadCount(currentUser.account);
+        const res = await api.getUnreadCount(currentUser.account, options);
         if (res?.status === "success" && Number.isSafeInteger(res.unread_count) && res.unread_count >= 0) {
             update.render(res.unread_count);
         }

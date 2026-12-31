@@ -82,8 +82,18 @@ export async function compressImageForUpload(file) {
     if (!Number.isFinite(file.size) || file.size < 0 || file.size > IMAGE_PROCESS.MAX_INPUT_BYTES) {
         throw new Error('Image exceeds upload budget');
     }
-    // 动图保持原格式；不由Canvas变为静态图片。
-    if (file.type === 'image/gif') { await validateImageFile(file); return file; }
+    // 动图保持原格式并校正扩展名；交由文件头识别，不信任扩展名派生的 MIME。
+    const detected = await validateImageFile(file);
+    if (detected.type === 'image/gif') {
+        // 原样上传，尺寸与文件大小须符合云端 GIF 预算；其余图片会被重新编码，不受此限。
+        if (Math.max(detected.width, detected.height) > IMAGE_PROCESS.GIF_MAX_EDGE
+            || detected.width * detected.height > IMAGE_PROCESS.GIF_MAX_PIXELS
+            || file.size > IMAGE_PROCESS.GIF_MAX_BYTES) {
+            throw new Error('GIF exceeds upload budget');
+        }
+        if (file.type === 'image/gif' && /\.gif$/i.test(file.name || '')) return file;
+        return new File([file], (file.name || 'image').replace(/\.[^/.]+$/, '') + '.gif', { type: 'image/gif' });
+    }
     return _processImageCore(file, {
         quality: 0.92, fillBackground: '#FFFFFF', maxFileSize: IMAGE_PROCESS.MAX_OUTPUT_BYTES,
         skipIfSmallJpeg: true, suffix: '.jpg'
@@ -112,7 +122,7 @@ export async function uploadFile(file, file_type, options = {}) {
         const res = await api.uploadFile(fileToUpload, file_type);
         
         if (!current()) return null;
-        if (res.status === "success") {
+        if (res?.status === "success" && res.success !== false) {
             feedback(`✅ ${t('publish.upload_success')}`);
             return res.url; 
         } else {
@@ -120,6 +130,7 @@ export async function uploadFile(file, file_type, options = {}) {
             return null;
         }
     } catch (error) {
+        if (error?.status === 429 && current()) throw error;
         feedback(t('publish.upload_error'), 'error');
         return null;
     }
@@ -221,7 +232,7 @@ export async function handlePublishSubmit(params) {
             const uploadType = type.includes("app") ? "app" : (type.includes("tool") || type === "skill" ? "tool" : "recommend");
             const jsonUploadRes = await api.uploadFile(jsonFile, uploadType);
             if (!scope.isCurrent()) return;
-            if (jsonUploadRes?.status !== "success" || typeof jsonUploadRes.url !== "string" || !jsonUploadRes.url.trim()) throw new Error("Invalid upload result");
+            if (jsonUploadRes?.status !== "success" || jsonUploadRes.success === false || typeof jsonUploadRes.url !== "string" || !jsonUploadRes.url.trim()) throw new Error("Invalid upload result");
             finalLink = jsonUploadRes.url; 
         }
 
@@ -240,7 +251,7 @@ export async function handlePublishSubmit(params) {
                 if (!scope.isCurrent()) return;
                 const uploadRes = await api.uploadFile(processedFile, "cover");
                 if (!scope.isCurrent()) return;
-                if (uploadRes?.status === "success" && typeof uploadRes.url === "string" && uploadRes.url.trim()) {
+                if (uploadRes?.status === "success" && uploadRes.success !== false && typeof uploadRes.url === "string" && uploadRes.url.trim()) {
                     uploadedUrls.push(uploadRes.url);
                 } else {
                     throw new Error("Invalid image upload result");
@@ -277,7 +288,7 @@ export async function handlePublishSubmit(params) {
             ? await api.updateItem(editItemData.id, currentUser.account, submitData)
             : await api.publishItem(submitData);
         if (!scope.isCurrent()) return;
-        if (result?.status !== "success") throw new Error("Invalid save result");
+        if (result?.status !== "success" || result.success === false) throw new Error("Invalid save result");
         committed = true;
         showToast(isEditMode ? `✅ ${t('publish.save_success')}` : `🎉 ${t('publish.publish_success')}`, "success");
         // 主保存已确认；派生缓存或界面回调异常不重新开放提交。
@@ -294,6 +305,20 @@ export async function handlePublishSubmit(params) {
             return;
         }
         // 已发出的保存可能在服务端提交；仅已知前置拒绝允许原表单重试。
+        const requestBodyBusy = err?.status === 429
+            && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
+        if (requestBodyBusy) {
+            showToast(t('feedback.request_busy'), "error");
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = submitBtnText;
+            return;
+        }
+        if (!saveAttempted && err?.status === 429) {
+            showToast(t('publish.upload_rate_limited'), "error");
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = submitBtnText;
+            return;
+        }
         const rejected = (err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
         outcomeUnknown = saveAttempted && !rejected;
         if (outcomeUnknown) {
@@ -302,7 +327,7 @@ export async function handlePublishSubmit(params) {
             submitBtn.innerHTML = t('publish.result_pending');
             return;
         }
-        showToast(t('common.operation_failed'), "error");
+        showToast(t(saveAttempted && err?.status === 429 ? 'feedback.operation_rate_limited' : 'common.operation_failed'), "error");
         submitBtn.disabled = false;
         submitBtn.innerHTML = submitBtnText;
     } finally {

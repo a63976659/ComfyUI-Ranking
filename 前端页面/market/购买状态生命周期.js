@@ -30,7 +30,7 @@ export function createPurchaseStatusScope(node, account) {
 }
 
 export function isValidPurchaseStatus(response) {
-    if (response?.status !== "success" || typeof response.owned !== "boolean") return false;
+    if (response?.status !== "success" || response.success === false || typeof response.owned !== "boolean") return false;
     if (!response.owned) return true;
     return typeof response.allow_refund === "boolean" && typeof response.can_refund === "boolean" && Number.isSafeInteger(response.price_paid) && response.price_paid >= 0
         && typeof response.refund_hours_left === "number" && Number.isFinite(response.refund_hours_left) && response.refund_hours_left >= 0;

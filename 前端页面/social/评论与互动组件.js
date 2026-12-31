@@ -213,7 +213,12 @@ export function createCommentSection(itemId, commentsData, currentUser, onCountC
                     } catch (error) {
                         if (!current() || operationGeneration !== generation) return;
                         if (confirmedWrite) refreshRequired();
-                        else if (!requested || isDefiniteCommentRejection(error)) showToast(t('feedback.delete_failed') + t('feedback.retry_suffix'), 'error');
+                        else if (!requested) showToast(t('feedback.delete_failed') + t('feedback.retry_suffix'), 'error');
+                        else if (isDefiniteCommentRejection(error)) {
+                            showToast(error?.status === 429
+                                ? t(error?.code === 'request_body_busy' && error?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                                : t('feedback.delete_failed') + t('feedback.retry_suffix'), 'error');
+                        }
                         else unconfirmed();
                     } finally {
                         if (current() && operationGeneration === generation) {
@@ -302,7 +307,11 @@ export function createCommentSection(itemId, commentsData, currentUser, onCountC
         } catch (error) {
             if (!current() || operationGeneration !== generation) return;
             if (confirmedWrite) refreshRequired();
-            else if (isDefiniteCommentRejection(error)) showToast(t('feedback.send_failed_retry'), 'error');
+            else if (isDefiniteCommentRejection(error)) {
+                showToast(error?.status === 429
+                    ? t(error?.code === 'request_body_busy' && error?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                    : t('feedback.send_failed_retry'), 'error');
+            }
             else unconfirmed();
         } finally {
             if (current() && operationGeneration === generation) { writePending = false; sending = false; setControls(); }

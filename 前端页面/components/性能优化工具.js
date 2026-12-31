@@ -389,7 +389,7 @@ export function createPaginationLoader(options) {
             // 加载失败，允许重试
             if (result === null) {
                 retryMessage.textContent = reportedFailure
-                    ? (listReadFailureReason(reportedFailure, translate, true) ?? translate("pagination.failed"))
+                    ? (listReadFailureReason(reportedFailure, translate, false) ?? translate("pagination.failed"))
                     : translate("pagination.failed");
                 currentPage = Math.max(1, currentPage - 1);
                 hasMore = false;
@@ -461,6 +461,18 @@ export function createPaginationLoader(options) {
         retryIndicator.remove();
     };
     
+    // 作废在途页但保留已提交页码，供原视图重新加载。
+    const invalidate = () => {
+        clearRetryFocus();
+        generation++;
+        if (isLoading) currentPage = Math.max(1, currentPage - 1);
+        isLoading = false;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        loadingIndicator.style.display = "none";
+        endIndicator.style.display = "none";
+        retryIndicator.style.display = "none";
+    };
+
     // 重置状态
     const reset = () => {
         clearRetryFocus();
@@ -479,6 +491,7 @@ export function createPaginationLoader(options) {
     return {
         start,
         stop,
+        invalidate,
         reset,
         load,
         get isLoading() { return isLoading; },
@@ -668,6 +681,58 @@ export function lazyLoadImages(container, selector = 'img') {
         if (img.dataset.src || img.src.startsWith('data:')) continue;
         makeLazy(img);
     }
+}
+
+// ==========================================
+// 🖼️ 空闲分片预取（懒加载图片预热）
+// ==========================================
+// 渲染完成后利用空闲时间分批预热尚未进入视口的懒加载图片（本地图片代理会落盘缓存），
+// 用户滚动到卡片时直接命中本地缓存；视图切换时调用返回的取消函数停止调度。
+const LAZY_PREFETCH = Object.freeze({ MAX: 12, CHUNK: 3, IDLE_TIMEOUT: 2000, FALLBACK_DELAY: 80 });
+
+export function prefetchLazyImages(container, { max = LAZY_PREFETCH.MAX, chunk = LAZY_PREFETCH.CHUNK, isCurrent = () => true } = {}) {
+    // 仅真实浏览器环境启用（Image 用于预热）；离线时不预热
+    if (typeof Image !== 'function' || typeof container?.querySelectorAll !== 'function') return null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+    const pending = Array.from(container.querySelectorAll('img[data-src]'))
+        .filter(img => typeof img.dataset?.src === 'string' && img.dataset.src && !img.dataset.src.startsWith('data:'))
+        .slice(0, max);
+    if (!pending.length) return null;
+    let cancelled = false, handle = null;
+    const preloaders = [];
+    const useIdle = typeof window.requestIdleCallback === 'function';
+    const cancel = () => {
+        if (cancelled) return;
+        cancelled = true;
+        if (handle !== null) {
+            if (useIdle) window.cancelIdleCallback?.(handle);
+            else clearTimeout(handle);
+            handle = null;
+        }
+        preloaders.length = 0;
+    };
+    const schedule = () => {
+        if (cancelled) return;
+        handle = useIdle
+            ? window.requestIdleCallback(run, { timeout: LAZY_PREFETCH.IDLE_TIMEOUT })
+            : setTimeout(run, LAZY_PREFETCH.FALLBACK_DELAY);
+    };
+    const run = () => {
+        handle = null;
+        if (cancelled) return;
+        if (!isCurrent()) { cancel(); return; }
+        for (let count = 0; count < chunk && pending.length; count++) {
+            const img = pending.shift();
+            if (!img.isConnected || typeof img.dataset?.src !== 'string' || !img.dataset.src) continue;
+            const preloader = new Image();
+            preloader.src = img.dataset.src;
+            preloaders.push(preloader);
+        }
+        if (pending.length) schedule();
+        else preloaders.length = 0;
+    };
+    schedule();
+    return cancel;
 }
 
 
@@ -1465,7 +1530,7 @@ export function isEmptyListRefreshWithExistingData(nextItems, currentItems) {
 function listReadFailureReason(error, translate, describeCache = true) {
     if (error?.name === 'ListCacheChangedError') return translate('feedback.list_changed_retry');
     switch (error?.status) {
-        case 401: return translate('feedback.list_auth_required');
+        case 401: return error?.authExpired ? null : translate('feedback.list_auth_required');
         case 403: return translate('feedback.list_forbidden');
         case 429: return translate('feedback.list_rate_limited');
         case 502:

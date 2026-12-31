@@ -102,7 +102,7 @@ function _getInstallOutcome(data, response = null) {
     if (Object.hasOwn(data, "outcomeUnknown") && data.outcomeUnknown !== false) return "unknown";
     if (data.message !== undefined && typeof data.message !== "string") return "unknown";
     if (data.status === "success") {
-        return (!response || response.ok) && !Object.hasOwn(data, "error") && !Object.hasOwn(data, "error_code")
+        return data.success !== false && (!response || response.ok) && !Object.hasOwn(data, "error") && !Object.hasOwn(data, "error_code")
             ? "success" : "unknown";
     }
     if ((!response && data.status !== "error") || (data.status !== undefined && data.status !== "error")) return "unknown";
@@ -120,14 +120,12 @@ const INSTALL_STAGE_KEYS = {
     validate: 'install.stage_validate',
     auth: 'install.stage_auth',
     cleanup: 'install.stage_cleanup',
-    git_mirror: 'install.stage_git_mirror',
     git_cloning: 'install.stage_git_clone',
-    git_fallback: 'install.stage_git_fallback',
-    git_direct: 'install.stage_git_direct',
     downloading: 'install.stage_downloading',
     download_done: 'install.stage_download_done',
     extracting: 'install.stage_extracting',
     installing: 'install.stage_installing',
+    publishing: 'install.stage_installing',
     complete: 'install.stage_complete',
     error: 'install.stage_failed'
 };
@@ -430,7 +428,7 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
                 try {
                     const wallet = await api.getWallet(account, scope.readOptions);
                     if (!isCurrent()) return;
-                    if (wallet?.status !== "success" || !Number.isSafeInteger(wallet.balance) || wallet.balance < 0) throw new Error();
+                    if (wallet?.status !== "success" || wallet.success === false || !Number.isSafeInteger(wallet.balance) || wallet.balance < 0) throw new Error();
                     balance = wallet.balance;
                 } catch (_) {
                     if (isCurrent()) showToast(t('common.network_error_retry'), "error");
@@ -464,7 +462,7 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
                                 : data?.error_code === 'invalid_skill_package' ? 'skill.invalid_package' : 'skill.source_unavailable');
                             throw new Error();
                         }
-                        if (!response.ok || data?.status !== "success" || data.error) throw new Error();
+                        if (!response.ok || data?.status !== "success" || data?.success === false || data.error) throw new Error();
                         if (isSkill && data.skill_repository_verified !== true) {
                             validationMessage = t('skill.cloud_update_required');
                             throw new Error();
@@ -485,7 +483,7 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
             try {
                 purchaseRes = await api.purchaseItem(account, itemData.id, isFree ? 0 : price);
                 if (!isCurrent()) return;
-                if (purchaseRes?.status !== "success" || typeof purchaseRes.already_owned !== "boolean"
+                if (purchaseRes?.status !== "success" || purchaseRes.success === false || typeof purchaseRes.already_owned !== "boolean"
                     || typeof purchaseRes.is_netdisk !== "boolean"
                     || (purchaseRes.netdisk_password != null && typeof purchaseRes.netdisk_password !== "string")) throw new Error();
             } catch (error) {
@@ -494,8 +492,11 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
                 if (["purchase_price_changed", "purchase_price_confirmation_required"].includes(error?.code)) {
                     phase = "unknown"; btnUse.removeAttribute("aria-busy");
                     inlineStatusBox.textContent = t('acquire.price_changed');
-                } else if (error?.status >= 400 && error.status < 500) {
-                    inlineStatusBox.textContent = t(error.status === 402 ? 'acquire.purchase_balance_short' : 'common.error');
+                } else if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 500 && error.status !== 408) {
+                    inlineStatusBox.textContent = t(error.status === 402 ? 'acquire.purchase_balance_short'
+                        : error.status === 429
+                            ? (error.code === 'request_body_busy' && error.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                            : 'common.error');
                 } else {
                     phase = "unknown"; btnUse.removeAttribute("aria-busy");
                     inlineStatusBox.textContent = t('acquire.purchase_unknown');
@@ -508,7 +509,7 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
             if (!isFree) {
                 const walletVersion = ++latestWalletRefresh;
                 api.getWallet(account, scope.readOptions).then(wallet => {
-                    if (walletVersion !== latestWalletRefresh || !isCurrent() || wallet?.status !== "success" || !Number.isSafeInteger(wallet.balance) || wallet.balance < 0) return;
+                    if (walletVersion !== latestWalletRefresh || !isCurrent() || wallet?.status !== "success" || wallet.success === false || !Number.isSafeInteger(wallet.balance) || wallet.balance < 0) return;
                     currentUser.balance = wallet.balance;
                     window.dispatchEvent(new CustomEvent("comfy-wallet-update", { detail: { account, balance: wallet.balance } }));
                 }).catch(() => {});
@@ -572,7 +573,7 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
                         phase = 'unknown'; btnUse.removeAttribute('aria-busy');
                         progress.error(t('skill.outcome_unknown')); return;
                     }
-                    if (result.status !== 'success' || result.installed !== true) {
+                    if (result.status !== 'success' || result.success === false || result.installed !== true) {
                         progress.error(skillFlow.skillErrorMessage({ code: result.error_code })); return;
                     }
                     progress.complete(t('install.complete'));
@@ -614,7 +615,7 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
                     if (previewResponse.ok) {
                         const previewData = await previewResponse.json();
                         if (!isCurrent()) return;
-                        if (previewData.status === "success") installPreview = previewData;
+                        if (previewData.status === "success" && previewData.success !== false) installPreview = previewData;
                     }
                 } catch (error) {
                     if (!isCurrent()) return;
@@ -705,7 +706,7 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
                         try {
                             const freshRes = await request(`/api/items/${itemData.id}`, scope.readOptions);
                             if (!isCurrent()) return;
-                            if (freshRes.status === "success" && freshRes.data) {
+                            if (freshRes.status === "success" && freshRes.success !== false && freshRes.data) {
                                 freshHasPrivateToken = !!freshRes.data.has_private_token;
                                 const freshSource = describeInstallSource(freshRes.data.link);
                                 sourceUnverified = !installSource || !freshSource;
@@ -810,11 +811,20 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
                         } catch(err) {
                             if (!isCurrent()) return;
                             if (!err?.fallbackSafe) {
-                                phase = "unknown"; btnUse.removeAttribute("aria-busy");
-                                const message = t('install.connection_uncertain');
+                                const definiteFailure = err?.outcomeUnknown === false
+                                    && typeof err?.error_code === 'string' && err.error_code.trim();
+                                if (!definiteFailure) {
+                                    phase = "unknown"; btnUse.removeAttribute("aria-busy");
+                                    const message = t('install.connection_uncertain');
+                                    progress.error(message);
+                                    progress.showDiagnostics(diagnostics.entries, err);
+                                    showToast(message, "error");
+                                    return;
+                                }
+                                const message = _getInstallErrorMessage(err);
                                 progress.error(message);
                                 progress.showDiagnostics(diagnostics.entries, err);
-                                showToast(message, "error");
+                                showToast(t('install.failed_for_item', { title: itemData.title, message }), "error");
                                 return;
                             }
                             // 降级到原接口
@@ -918,7 +928,7 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
                     );
 
                     if (!isCurrent()) return;
-                    if (result.status === "success") {
+                    if (result.status === "success" && result.success !== false) {
                         const graphLoaded = await _loadGraphToCanvas(result.data, isCurrent);
                         if (!isCurrent()) return;
                         if (!graphLoaded) {
@@ -998,7 +1008,7 @@ export function setupResourceInstall(btnUse, itemData, currentUser, inlineStatus
                             showToast(t('common.parse_error'), "error");
                             return;
                         }
-                        if (data?.status !== "success") {
+                        if (data?.status !== "success" || data.success === false) {
                             // 旧式响应的服务端原文可能未本地化，也可能包含上游诊断/链接信息；
                             // 使用稳定双语类别提示，不把远端正文直接展示或写入诊断日志。
                             const message = t('workflow.error_remote');

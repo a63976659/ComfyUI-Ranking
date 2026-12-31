@@ -22,7 +22,7 @@
  */
 
 import { readUserSession, writeUserSession, sessionProfile } from "./用户会话存储.js";
-import { API, CACHE } from "./全局配置.js";
+import { API, CACHE, invalidateAllCachedProfiles } from "./全局配置.js";
 import { clearSensitiveCache, clearAllCache } from "../components/性能优化工具.js";
 
 function safeRemoveStorageItem(storageKind, key) {
@@ -354,6 +354,8 @@ export function logoutAndClearUserData(account = null) {
     safeRemoveStorageItem('local', "ComfyCommunity_ChatHistory");
     safeRemoveStorageItem('local', "ComfyRanking_Notifications");
     safeRemoveStorageItem('local', "ComfyRanking_ChatList");
+    // 失效资料缓存来源并取消挂起的资料校对，防止登出后旧结果回写或通知订阅者
+    invalidateAllCachedProfiles();
     // 清除所有 ComfyRanking_ 前缀的数据缓存与内存敏感数据
     try {
         clearAllCache();

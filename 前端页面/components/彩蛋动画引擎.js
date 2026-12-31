@@ -5,6 +5,8 @@
 // 触发方式: 点击底部"猪的飞行梦"链接
 // 功能: 在新标签页打开全屏3D动画
 
+import { t, getLanguage } from './用户体验_国际化.js';
+
 /**
  * 在新标签页打开彩蛋动画页面
  */
@@ -19,7 +21,7 @@ export function openEasterEggPage(newWindow, { language, title, hint, speedLabel
 /**
  * 生成完整的彩蛋动画HTML页面
  */
-function generateFullHTML({ language = 'zh-CN', title = '猪的飞行梦', hint = '鼠标移动改变视角 | PgUp加速 PgDn减速 | ESC关闭', speedLabel = '速度' } = {}) {
+function generateFullHTML({ language = getLanguage(), title = t('easter.title'), hint = t('easter.hint'), speedLabel = t('easter.speed') } = {}) {
     const safeLanguage = language === 'en-US' ? 'en-US' : 'zh-CN';
     const speedLabelLiteral = JSON.stringify(speedLabel);
     return `<!DOCTYPE html>

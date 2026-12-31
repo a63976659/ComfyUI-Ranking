@@ -47,7 +47,7 @@ export function attachInstallDirectory(container, body, scope, { skill = false }
             }
             const result = await readLocalJSON(response, controller, LOCAL_INSTALL_DIRECTORY.RESPONSE_MAX_BYTES);
             if (!current()) return;
-            if (response.ok && result && !Array.isArray(result) && result.status === 'success'
+            if (response.ok && result && !Array.isArray(result) && result.status === 'success' && result.success !== false
                     && result.phase === 'opened' && result.opened === true && result.installed === false
                     && !Object.hasOwn(result, 'error') && !Object.hasOwn(result, 'error_code')) {
                 notice.textContent = t('install.directory_requested');

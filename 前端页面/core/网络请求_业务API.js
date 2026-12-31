@@ -17,6 +17,12 @@ function requestPublicList(endpoint, options = {}) {
     return request(endpoint, { ...options, validateResponse: requireListResponseData });
 }
 
+export function createTipRequestId() {
+    const cryptoApi = globalThis.crypto;
+    if (cryptoApi && typeof cryptoApi.randomUUID === 'function') return cryptoApi.randomUUID();
+    return `tip-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 function publicationHeaders(options) {
     if (options?.publicationId === undefined) return undefined;
     if (typeof options.publicationId !== 'string' || !/^[0-9a-f]{32}$/.test(options.publicationId)) throw new Error('Invalid publication identity');
@@ -65,22 +71,22 @@ const api = {
     async getUserProfile(account, options = {}) { return request(`/api/users/${account}`, options); },
     async updateUserProfile(account, data) {
         const response = await request(`/api/users/${account}`, { method: "PUT", body: data });
-        if (response?.status === 'success') invalidateCachedProfiles([account]);
+        if (response?.status === 'success' && response.success !== false) invalidateCachedProfiles([account]);
         return response;
     },
     async updateUserSettings(account, data) {
         const response = await request(`/api/users/${account}/settings`, { method: "PUT", body: data });
-        if (response?.status === 'success') invalidateCachedProfiles([account]);
+        if (response?.status === 'success' && response.success !== false) invalidateCachedProfiles([account]);
         return response;
     },
     async updatePrivacy(account, privacy) {
         const response = await request(`/api/users/${account}/privacy`, { method: "PUT", body: privacy });
-        if (response?.status === 'success') invalidateCachedProfiles([account]);
+        if (response?.status === 'success' && response.success !== false) invalidateCachedProfiles([account]);
         return response;
     },
     async toggleFollow(userId, targetAccount, isActive) {
         const response = await request("/api/users/follow", { method: "POST", body: { user_id: userId, target_account: targetAccount, is_active: isActive } });
-        if (response?.status === 'success') invalidateFollowCaches(userId, targetAccount);
+        if (response?.status === 'success' && response.success !== false) invalidateFollowCaches(userId, targetAccount);
         return response;
     },
     async getCreators(sort, limit, options = {}) { return requestPublicList(`/api/creators?sort=${sort}&limit=${limit}`, options); },
@@ -97,7 +103,9 @@ const api = {
         const formData = new FormData();
         formData.append("file", file);
         formData.append("file_type", fileType);
-        return request("/api/upload", { method: "POST", body: formData, timeout, retries: 0 });
+        const uploadRequestId = createTipRequestId();
+        return request("/api/upload", { method: "POST", body: formData, timeout, retries: 0,
+            headers: { "Idempotency-Key": uploadRequestId } });
     },
     async publishItem(data) { return request("/api/items", { method: "POST", body: data }); },
     // NOTE: author 未 encodeURIComponent，与 assignee/account 等编码不一致；
@@ -129,7 +137,7 @@ const api = {
     async deleteComment(itemId, commentId) { return request(`/api/comments/${itemId}/${commentId}`, { method: "DELETE" }); },
     async getMessages(account, options = {}) { return request(`/api/messages/${account}`, options); },
     // 🔥 新增：轻量级获取未读消息数量（不标记已读，用于轮询红点）
-    async getUnreadCount(account) { return request(`/api/messages/${account}?count_only=true`); },
+    async getUnreadCount(account, options = {}) { return request(`/api/messages/${account}?count_only=true`, options); },
     async markMessagesRead(account) { return request(`/api/messages/${account}/read`, { method: "POST" }); },
     async sendPrivateMessage(sender, receiver, content, clientRequestId) {
         const path = clientRequestId === undefined ? "/api/messages/private" : "/api/messages/private/idempotent";
@@ -168,14 +176,14 @@ const api = {
         return request(`/api/wallet/${account}/sales-stats`);
     },
     
-    async tipUser(senderAccount, targetAccount, amount, isAnonymous, itemId = null) {
+    async tipUser(senderAccount, targetAccount, amount, isAnonymous, itemId = null, requestId = createTipRequestId()) {
         // 🐛 Bug修复：itemId 可选，但记录日志便于排查
         if (itemId === undefined) {
             console.warn('⚠️ tipUser: itemId 为 undefined，将按无关联项目处理');
         }
         return request("/api/wallet/tip", { 
             method: "POST", 
-            body: { sender_account: senderAccount, target_account: targetAccount, amount: amount, is_anonymous: isAnonymous, item_id: itemId } 
+            body: { sender_account: senderAccount, target_account: targetAccount, amount: amount, is_anonymous: isAnonymous, item_id: itemId, request_id: requestId } 
         }); 
     }, 
     async purchaseItem(account, itemId, expectedPrice) {
@@ -189,6 +197,7 @@ const api = {
         return request("/api/wallet/purchase", { method: "POST", body });
     },
     async submitWithdraw(data) { return request("/api/wallet/withdraw", { method: "POST", body: data }); },
+    async cancelWithdrawal(txId) { return request(`/api/wallet/withdrawals/${encodeURIComponent(txId)}/cancel`, { method: "POST" }); },
 
     // ==========================================
     // 💬 讨论区 API
@@ -214,8 +223,8 @@ const api = {
     async togglePostFavorite(postId) { 
         return request(`/api/posts/${postId}/favorite`, { method: "POST" }); 
     },
-    async tipPost(postId, amount, isAnon = false) { 
-        return request(`/api/posts/${postId}/tip?amount=${amount}&is_anon=${isAnon}`, { method: "POST" }); 
+    async tipPost(postId, amount, isAnon = false, requestId = createTipRequestId()) { 
+        return request(`/api/posts/${postId}/tip?amount=${amount}&is_anon=${isAnon}&request_id=${encodeURIComponent(requestId)}`, { method: "POST" }); 
     },
     async getPostComments(postId, options = {}) {
         return request(`/api/posts/${postId}/comments`, options);
@@ -257,8 +266,8 @@ const api = {
     async togglePromptFavorite(promptId) {
         return request(`/api/prompts/${promptId}/favorite`, { method: "POST" });
     },
-    async tipPrompt(promptId, amount, isAnon = false) {
-        return request(`/api/prompts/${promptId}/tip?amount=${amount}&is_anon=${isAnon}`, { method: "POST" });
+    async tipPrompt(promptId, amount, isAnon = false, requestId = createTipRequestId()) {
+        return request(`/api/prompts/${promptId}/tip?amount=${amount}&is_anon=${isAnon}&request_id=${encodeURIComponent(requestId)}`, { method: "POST" });
     },
     async getPromptComments(promptId, options = {}) {
         return request(`/api/prompts/${promptId}/comments`, options);
@@ -351,8 +360,8 @@ const api = {
     async toggleTaskFavorite(taskId) {
         return request(`/api/tasks/${taskId}/favorite`, { method: "POST" });
     },
-    async tipTask(taskId, amount, isAnon = false) {
-        return request(`/api/tasks/${taskId}/tip?amount=${amount}&is_anon=${isAnon}`, { method: "POST" });
+    async tipTask(taskId, amount, isAnon = false, requestId = createTipRequestId()) {
+        return request(`/api/tasks/${taskId}/tip?amount=${amount}&is_anon=${isAnon}&request_id=${encodeURIComponent(requestId)}`, { method: "POST" });
     },
     async getTaskComments(taskId, options = {}) {
         return request(`/api/tasks/${taskId}/comments`, options);

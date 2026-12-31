@@ -2,7 +2,7 @@
 export function isConfirmedCommentResponse(response, account, replyTo = null) {
     const data = response?.data;
     return typeof account === 'string' && account.trim().length > 0
-        && response?.status === 'success' && !!data && typeof data === 'object' && !Array.isArray(data)
+        && response?.status === 'success' && response.success !== false && !!data && typeof data === 'object' && !Array.isArray(data)
         && typeof data.id === 'string' && data.id.trim().length > 0
         && data.author === account && typeof data.content === 'string' && data.content.trim().length > 0
         && data.isDeleted === false && Array.isArray(data.replies) && data.replies.length === 0
@@ -12,7 +12,7 @@ export function isConfirmedCommentResponse(response, account, replyTo = null) {
 }
 
 export function isConfirmedCommentDeletion(response) {
-    return response?.status === 'success';
+    return response?.status === 'success' && response.success !== false;
 }
 
 export function isDefiniteCommentRejection(error) {
@@ -23,7 +23,7 @@ export function isConfirmedDedicatedCommentResponse(response, account, content) 
     const data = response?.data;
     return typeof account === 'string' && !!account.trim()
         && typeof content === 'string' && !!content.trim()
-        && response?.status === 'success' && !!data && typeof data === 'object' && !Array.isArray(data)
+        && response?.status === 'success' && response.success !== false && !!data && typeof data === 'object' && !Array.isArray(data)
         && typeof data.id === 'string' && !!data.id.trim()
         && data.author === account && data.content === content;
 }

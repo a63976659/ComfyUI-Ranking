@@ -130,14 +130,16 @@ export function showResourceRefundDialog({ itemData, currentUser, pricePaid, onR
         try {
             result = await api.requestRefund(account, itemId);
             if (!scope.isCurrent()) return;
-        } catch {
+        } catch (error) {
             if (!scope.isCurrent()) return;
             phase = "confirm";
-            showToast(t("item.refund_request_failed"), "error");
+            showToast(t(error?.status === 429
+                ? (error?.code === "request_body_busy" && error?.requestBodyRejected === true ? "feedback.request_busy" : "feedback.operation_rate_limited")
+                : "item.refund_request_failed"), "error");
             close();
             return;
         }
-        if (result?.status !== "success") {
+        if (result?.status !== "success" || result.success === false) {
             phase = "confirm";
             showToast(t("item.refund_failed_retry"), "error");
             close();

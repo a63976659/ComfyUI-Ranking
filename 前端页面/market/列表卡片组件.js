@@ -3,6 +3,7 @@ import { createCommentSection, setupToggleButton, createRatingStars, isValidRati
 import { api, captureRequestSession } from "../core/网络请求API.js";
 import { openOtherUserProfileModal } from "../profile/个人中心视图.js";
 import { recordView, escapeHtml } from "../components/互动工具函数.js";  // 🧹 P2归一：escapeHtml 局部副本已移除
+import { crIcon } from "../components/图标组件.js";
 import { renderItemTrendChart } from "../components/图表渲染组件.js";
 import { getCoverSandboxHTML, setupImageSandboxEvents, cleanupImageSandbox } from "../components/图片沙盒组件.js";
 import { setupResourceInstall, checkItemStatus } from "./资源安装引擎.js";
@@ -99,7 +100,7 @@ export function createItemCard(itemData, currentUser = null, contextType = null)
     // 避免标题容器的 overflow: hidden + ellipsis 在长标题时把徽章一并裁掉
     const installStatus = checkItemStatus(itemData.id, itemData.latest_version);
     const updateBadgeHtml = installStatus.hasUpdate 
-        ? `<span class="card-update-badge">🔄 ${t('market.update_available')}</span>`
+        ? `<span class="card-update-badge">${crIcon("refresh", 11)} ${t('market.update_available')}</span>`
         : '';
 
     const summaryView = document.createElement("div");
@@ -113,15 +114,15 @@ export function createItemCard(itemData, currentUser = null, contextType = null)
             <button type="button" id="${cardId}-toggle" class="card-summary__title card-summary__toggle" aria-expanded="false" aria-controls="${cardId}-details">${escapeHtml(itemData.title || t('item.untitled'))}</button>
             ${updateBadgeHtml}
             <span class="card-summary__top-stats">
-                <span data-stat="uses" class="card-summary__stat">📥 ${escapeHtml(itemData.uses || 0)}</span>
-                <span data-stat="views" class="card-summary__stat">🔥 ${escapeHtml(itemData.views || 0)}</span>
+                <span data-stat="uses" class="card-summary__stat">${crIcon("download", 13)} ${escapeHtml(itemData.uses || 0)}</span>
+                <span data-stat="views" class="card-summary__stat">${crIcon("fire", 13)} ${escapeHtml(itemData.views || 0)}</span>
             </span>
         </div>
         <!-- 第2行: 描述 -->
         <div class="card-summary__description">${escapeHtml(itemData.shortDesc)}</div>
         <!-- 第3行: 互动数据 + 发布者信息 -->
         <div class="card-summary__footer">
-            <span data-stat="likes">👍 ${escapeHtml(itemData.likes || 0)}</span> <span data-stat="favorites">🔖 ${escapeHtml(itemData.favorites || 0)}</span> <span class="card-comment-count">💬 ${escapeHtml(initialCommentCount)}</span>
+            <span data-stat="likes">${crIcon("thumbsUp", 13)} ${escapeHtml(itemData.likes || 0)}</span> <span data-stat="favorites">${crIcon("bookmark", 13)} ${escapeHtml(itemData.favorites || 0)}</span> <span class="card-comment-count">${crIcon("comment", 13)} ${escapeHtml(initialCommentCount)}</span>
             <button type="button" class="card-author-info card-summary__author" ${itemData.author ? '' : 'disabled'}>
                 <img class="card-author-avatar card-summary__avatar" alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect fill='%23333' width='40' height='40' rx='20'/%3E%3Ctext x='20' y='25' text-anchor='middle' fill='%23666' font-size='16'%3E%3F%3C/text%3E%3C/svg%3E">
                 <span class="card-author-name card-summary__author-name">${escapeHtml(itemData.author || t('common.unknown_user'))}</span>
@@ -294,7 +295,7 @@ export function createItemCard(itemData, currentUser = null, contextType = null)
                 return { status: "cancelled" };
             }
             const response = await api.toggleInteraction(itemData.id, currentUser.account, type, isActive);
-            if (response?.status === "success" && Number.isSafeInteger(response.new_count) && response.new_count >= 0) {
+            if (response?.status === "success" && response?.success !== false && Number.isSafeInteger(response.new_count) && response.new_count >= 0) {
                 const membershipKey = type === "like" ? "liked_by" : "favorited_by";
                 const countKey = type === "like" ? "likes" : "favorites";
                 const previousMembers = Array.isArray(itemData[membershipKey]) ? itemData[membershipKey] : [];
@@ -303,7 +304,7 @@ export function createItemCard(itemData, currentUser = null, contextType = null)
                 itemData[membershipKey] = members;
                 itemData[countKey] = response.new_count;
                 const summaryCount = summaryView.querySelector(type === "like" ? '[data-stat="likes"]' : '[data-stat="favorites"]');
-                if (summaryCount) summaryCount.textContent = `${type === "like" ? "👍" : "🔖"} ${response.new_count}`;
+                if (summaryCount) summaryCount.innerHTML = `${crIcon(type === "like" ? "thumbsUp" : "bookmark", 13)} ${escapeHtml(response.new_count)}`;
             }
             return response ?? { status: "error" };
         };
@@ -440,7 +441,7 @@ export function createItemCard(itemData, currentUser = null, contextType = null)
             recordView(api.recordItemView, itemData.id, 'item', (result) => {
                 if (result?.views !== undefined) {
                     const viewsEl = summaryView.querySelector('[data-stat="views"]');
-                    if (viewsEl) viewsEl.textContent = `🔥 ${result.views}`;
+                    if (viewsEl) viewsEl.innerHTML = `${crIcon("fire", 13)} ${escapeHtml(result.views)}`;
                 }
             });
             
@@ -462,7 +463,7 @@ export function createItemCard(itemData, currentUser = null, contextType = null)
         if (commentUI) return;
         commentUI = createCommentSection(itemData.id, itemData.commentsData || [], currentUser, (newCount) => {
             const badge = summaryView.querySelector(".card-comment-count");
-            if (badge) badge.innerText = `💬 ${newCount}`;
+            if (badge) badge.innerHTML = `${crIcon("comment", 13)} ${escapeHtml(newCount)}`;
         }, itemData.author);
         commentsContainer.appendChild(commentUI);
     }

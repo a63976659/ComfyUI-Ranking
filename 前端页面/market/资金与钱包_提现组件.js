@@ -173,19 +173,21 @@ export async function openWithdrawModal(currentUser, onSuccess) {
     btnSendCode.onclick = async () => {
         if (!scope.isCurrent() || btnSendCode.disabled) return;
         _setButtonState(btnSendCode, true, "#555", t('wallet.withdraw.sending'));
+        let codeSendAttempted = false;
         try {
             const profile = await api.getUserProfile(account, { noCache: true, noStore: true, componentId,
                 timeout: API.BACKGROUND_TIMEOUT, retries: API.BACKGROUND_RETRIES });
             if (!scope.isCurrent()) return;
-            if (!profile || typeof profile !== "object" || Array.isArray(profile) || profile.status !== "success" ||
+            if (!profile || typeof profile !== "object" || Array.isArray(profile) || profile.status !== "success" || profile.success === false ||
                     !profile.data || typeof profile.data !== "object" ||
                     Array.isArray(profile.data) || profile.data.account !== account ||
                     typeof profile.data.email !== "string" || !profile.data.email.trim()) {
                 throw new Error("unconfirmed withdrawal contact");
             }
+            codeSendAttempted = true;
             const result = await api.sendVerifyCode(profile.data.email, "email", "withdraw", account);
             if (!scope.isCurrent()) return;
-            if (!result || typeof result !== "object" || Array.isArray(result) || result.status !== "success") {
+            if (!result || typeof result !== "object" || Array.isArray(result) || result.status !== "success" || result.success === false) {
                 throw new Error("unconfirmed verification code");
             }
             showToast(t('wallet.withdraw.code_sent'), "success");
@@ -201,7 +203,19 @@ export async function openWithdrawModal(currentUser, onSuccess) {
             }, 1000);
         } catch (error) {
             if (!scope.isCurrent()) return;
-            showToast(t('wallet.withdraw.code_failed'), "error");
+            const requestBodyBusy = error?.status === 429
+                && error?.code === 'request_body_busy' && error?.requestBodyRejected === true;
+            const rejected = requestBodyBusy || error?.requestBodyRejected === true
+                || (codeSendAttempted && error?.status === 429);
+            if (codeSendAttempted && !rejected) {
+                showToast(t('wallet.withdraw.code_unconfirmed'), "error");
+                _setButtonState(btnSendCode, true, "#555", t('wallet.withdraw.code_pending'));
+                return;
+            }
+            const message = requestBodyBusy ? t('feedback.request_busy')
+                : codeSendAttempted && error?.status === 429 ? t('wallet.withdraw.code_rate_limited')
+                : t('wallet.withdraw.code_failed');
+            showToast(message, "error");
             _setButtonState(btnSendCode, false, "#2196F3", t('wallet.withdraw.get_code'));
         }
     };
@@ -234,7 +248,7 @@ export async function openWithdrawModal(currentUser, onSuccess) {
             clearTimeout(deadline);
             
             if (!scope.isCurrent()) return;
-            if (result?.status !== 'success') throw new Error('unconfirmed withdrawal');
+            if (result?.status !== 'success' || result.success === false) throw new Error('unconfirmed withdrawal');
             showToast(t('wallet.withdraw.success'), "success");
             scope.dispose();
             globalModal.closeModal(modalElement);
@@ -243,8 +257,12 @@ export async function openWithdrawModal(currentUser, onSuccess) {
         } catch (error) {
             clearTimeout(deadline);
             if (!scope.isCurrent()) return;
+            const requestBodyBusy = error?.status === 429
+                && error?.code === 'request_body_busy' && error?.requestBodyRejected === true;
             const rejected = (error.requestBodyRejected === true || [400, 401, 403, 404, 422, 429].includes(error.status));
-            showToast(t(rejected ? 'wallet.withdraw.submit_failed' : 'wallet.withdraw.timeout'), 'warning');
+            showToast(t(requestBodyBusy ? 'feedback.request_busy'
+                : error?.status === 429 ? 'wallet.withdraw.submit_rate_limited'
+                : rejected ? 'wallet.withdraw.submit_failed' : 'wallet.withdraw.timeout'), 'warning');
             if (rejected) {
                 isSubmitting = false;
                 _setButtonState(btnSubmit, false, '#4CAF50', t('wallet.withdraw.confirm'));

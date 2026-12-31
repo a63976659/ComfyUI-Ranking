@@ -49,6 +49,11 @@ const shouldShowTimeSeparator = (prevMsg, currMsg) => {
     return (curr - prev) > TIME_GAP_THRESHOLD;
 };
 
+// 聊天面板打开时的轮询间隔：优先 CHAT_INTERVAL，未配置时沿用全局 INTERVAL
+export function chatPollInterval() {
+    return CACHE.MESSAGE_POLL?.CHAT_INTERVAL || CACHE.MESSAGE_POLL?.INTERVAL;
+}
+
 export function openChatModal(currentUser, targetAccount = null) {
     if (!currentUser?.account || getUser()?.account !== currentUser.account) return showToast(t("notif.login_required"), "warning");
     const _attachAvatarInteraction = (avatarEl, account, currentUser) => {
@@ -434,16 +439,19 @@ export function openChatModal(currentUser, targetAccount = null) {
             }
             const result = await api.sendPrivateMessage(currentUser.account, target, txt, pending.id);
             if (!current()) return;
-            if (result?.status !== 'success' || typeof result.data?.id !== 'string' || !result.data.id
+            if (result?.status !== 'success' || result.success === false || typeof result.data?.id !== 'string' || !result.data.id
                 || result.data.client_request_id !== pending.id) throw new Error('Unconfirmed message');
             if (pendingMessages.get(target) === pending) pendingMessages.delete(target);
             if (inputField.value === originalInput) { inputField.value = ''; drafts.delete(target); adjustHeight(); }
             await Promise.allSettled([loadChatHistory(target, currentTargetInfo?.name, currentTargetInfo?.avatar), loadChatList()]);
         } catch (error) {
             if (current()) {
-                const message = error?.status === 404 ? t('chat.send_service_unavailable')
-                    : error?.status === 409 ? t('chat.send_request_conflict')
-                    : error?.status >= 400 && error?.status < 500 ? t('chat.send_rejected') : t('chat.send_unconfirmed');
+                const status = Number.isInteger(error?.status) ? error.status : null;
+                const message = status === 404 ? t('chat.send_service_unavailable')
+                    : status === 409 ? t('chat.send_request_conflict')
+                    : status === 429
+                        ? t(error?.code === 'request_body_busy' && error?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                    : status !== null && status >= 400 && status < 500 && status !== 408 ? t('chat.send_rejected') : t('chat.send_unconfirmed');
                 showToast(message, 'error');
             }
         }
@@ -464,15 +472,18 @@ export function openChatModal(currentUser, targetAccount = null) {
         }
     };
     
-    // 每轮完成后续排，慢网络不叠加读取；页面销毁后不再续排。
+    // 每轮完成后续排，慢网络不叠加读取；页面销毁后不再续排，标签页隐藏时跳过本轮网络读取。
+    // 聊天面板打开时使用更短的 CHAT_INTERVAL（未配置时沿用全局 INTERVAL）。
     const poll = async () => {
         if (!scope.isCurrent()) return;
-        const list = await loadChatList();
-        if (scope.isCurrent() && currentChatTarget && list.some(chat => (chat.target_account || chat.account || chat.receiver || chat.sender) === currentChatTarget
-            && validUnreadCount(chat.unread_count) > 0)) {
-            await loadChatHistory(currentChatTarget, currentTargetInfo?.name, currentTargetInfo?.avatar);
+        if (!document.hidden) {
+            const list = await loadChatList();
+            if (scope.isCurrent() && currentChatTarget && list.some(chat => (chat.target_account || chat.account || chat.receiver || chat.sender) === currentChatTarget
+                && validUnreadCount(chat.unread_count) > 0)) {
+                await loadChatHistory(currentChatTarget, currentTargetInfo?.name, currentTargetInfo?.avatar);
+            }
         }
-        if (scope.isCurrent()) pollTimer = setTimeout(poll, CACHE.MESSAGE_POLL.INTERVAL);
+        if (scope.isCurrent()) pollTimer = setTimeout(poll, chatPollInterval());
     };
     window.dispatchEvent(new CustomEvent('comfy-route-view', { detail: { view: container } }));
     constructing = false;
@@ -480,7 +491,7 @@ export function openChatModal(currentUser, targetAccount = null) {
     observer = new MutationObserver(() => { if (!container.isConnected) cleanup(); });
     observer.observe(document.body, { childList: true, subtree: true });
     void loadChatList();
-    if (CACHE.MESSAGE_POLL?.ENABLED) pollTimer = setTimeout(poll, CACHE.MESSAGE_POLL.INTERVAL);
+    if (CACHE.MESSAGE_POLL?.ENABLED) pollTimer = setTimeout(poll, chatPollInterval());
     if (targetAccount) void loadChatHistory(targetAccount, targetAccount, null);
     else {
         try {
@@ -494,11 +505,11 @@ export function openChatModal(currentUser, targetAccount = null) {
 // 🔔 聊天未读红点：汇总 chats.json 各会话未读数，驱动顶部导航 ✉️ 按钮的红点。
 //    私信提醒已从铃铛(🔔)迁移至此——铃铛未读数不再计入 private，避免同一提醒重复出现。
 //    与 loadUnreadCount(通知中心) 保持一致的写法：从传入按钮内查询徽标元素并回写。
-export async function loadChatUnreadCount(currentUser, chatBtn) {
+export async function loadChatUnreadCount(currentUser, chatBtn, options = {}) {
     const update = createUnreadBadgeUpdate(chatBtn, '#chat-unread-badge', currentUser?.account);
     if (!currentUser?.account || !chatBtn?.querySelector("#chat-unread-badge")) return 0;
     try {
-        const res = await api.getChatList(currentUser.account);
+        const res = await api.getChatList(currentUser.account, options);
         if (res?.status !== "success" || !Array.isArray(res.data)
             || res.data.some(chat => !chat || !Number.isSafeInteger(chat.unread_count) || chat.unread_count < 0)) return 0;
         const list = res.data;

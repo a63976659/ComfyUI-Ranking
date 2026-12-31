@@ -13,6 +13,7 @@ import { api, captureRequestSession } from "./网络请求API.js";  // 🔴 编�
 import { CACHE, UI, getBackgroundKey, IS_WEB_MODE, normalizeProfileImageUrl } from "./全局配置.js";
 import { debounce } from "../components/性能优化工具.js";
 import { scrollCardIntoView } from "../components/动画音效引擎.js";
+import { isCloudReachable } from "./状态管理.js";
 import { cleanupImageSandbox } from "../components/图片沙盒组件.js";  // 🔧 P3优化：导入清理函数
 import { getVersionConfig, formatVersionString } from "../components/关于插件组件.js";  // 🏷️ 动态版本号
 // 🎯 P2 用户体验增强
@@ -90,10 +91,16 @@ const BackgroundStore = {
 
 // 🔧 P1修复：window 监听注册表（语言切换会重建 buildSidebarDOM，需先移除旧监听防止累积泄漏）
 let _sidebarWindowListeners = [];
+let _sidebarWidthObserver = null;
 let _sidebarInstanceSequence = 0;
 let _sidebarInlineViewCleanup = null;
 let _sidebarListCleanup = null;
 function _cleanupSidebarWindowListeners() {
+    if (_sidebarWidthObserver) {
+        try { _sidebarWidthObserver.disconnect(); }
+        catch { console.warn('Sidebar cleanup failed'); }
+        _sidebarWidthObserver = null;
+    }
     const cleanupList = _sidebarListCleanup;
     const cleanupInline = _sidebarInlineViewCleanup;
     _sidebarListCleanup = null;
@@ -110,6 +117,26 @@ function _cleanupSidebarWindowListeners() {
 function _onSidebarWindow(event, handler) {
     window.addEventListener(event, handler);
     _sidebarWindowListeners.push({ event, handler });
+}
+
+// 侧边栏宽度分档：以容器实际宽度为准（不依赖浏览器窗口宽度），供 CSS 属性选择器适配
+const SIDEBAR_WIDTH_TIERS = [
+    { max: 360, value: "xs" },
+    { max: 480, value: "sm" },
+    { max: 520, value: "md" },
+    { max: Infinity, value: "lg" },
+];
+function applySidebarWidthTier(root) {
+    const width = root?.clientWidth || 0;
+    if (width <= 0) return;
+    const tier = SIDEBAR_WIDTH_TIERS.find(item => width <= item.max)?.value;
+    if (tier && root.dataset.crkWidth !== tier) root.dataset.crkWidth = tier;
+}
+function observeSidebarWidth(root) {
+    applySidebarWidthTier(root);
+    if (typeof ResizeObserver !== "function") return;
+    _sidebarWidthObserver = new ResizeObserver(() => applySidebarWidthTier(root));
+    _sidebarWidthObserver.observe(root);
 }
 
 async function loadDetailFactory() {
@@ -141,6 +168,8 @@ export function buildSidebarDOM() {
 
     const container = document.createElement("div");
     container.className = "comfy-ranking-root";
+    observeSidebarWidth(container);
+    if (typeof ResizeObserver !== "function") _onSidebarWindow("resize", () => applySidebarWidthTier(container));
     
     // 加载本地背景图
     _applySidebarBackground(container, BackgroundStore.load());
@@ -260,11 +289,11 @@ export function buildSidebarDOM() {
             <a href="https://github.com/a63976659/ComfyUI-Ranking" target="_blank" rel="noopener noreferrer" class="sidebar-footer__link sidebar-footer__link--community">🌍 ${t('footer.community_name')}</a>
             <a href="https://github.com/a63976659" target="_blank" rel="noopener noreferrer" class="sidebar-footer__link sidebar-footer__link--github">🐙 GitHub</a>
             <a href="https://huggingface.co/ZHIWEI666" target="_blank" rel="noopener noreferrer" class="sidebar-footer__link sidebar-footer__link--huggingface">🤗 Hugging Face</a>
-            <a href="#" target="_blank" rel="noopener noreferrer" class="sidebar-footer__link sidebar-footer__link--company">🏢 砚影科技</a>
+            <a href="#" target="_blank" rel="noopener noreferrer" class="sidebar-footer__link sidebar-footer__link--company">🏢 ${t('footer.company_name')}</a>
             <a href="https://www.bilibili.com/video/BV1x4XzBXEk9" target="_blank" rel="noopener noreferrer" class="sidebar-footer__link sidebar-footer__link--bilibili">📺 Bilibili</a>
         </div>
         <div class="sidebar-footer__meta">
-            <span>MIT License Copyright (c) 2026 <a href="#" id="easter-egg-trigger" class="sidebar-footer__link sidebar-footer__link--easter-egg">猪的飞行梦</a></span>
+            <span>MIT License Copyright (c) 2026 <a href="#" id="easter-egg-trigger" class="sidebar-footer__link sidebar-footer__link--easter-egg">${t('easter.title')}</a></span>
             <span class="sidebar-footer__separator" aria-hidden="true">|</span>
             <span class="footer-version-label">${t('common.loading')}</span>
         </div>
@@ -358,7 +387,7 @@ export function buildSidebarDOM() {
         }
     };
 
-    const hideInlineView = (returnFromRoute = false) => {
+    const hideInlineView = (returnFromRoute = false, { reloadList = true } = {}) => {
         const restoreFocus = returnFromRoute && restoreInlineReturnFocus
             && activeInlineView?.contains(document.activeElement) ? restoreInlineReturnFocus : null;
         listNavigationGeneration++;
@@ -369,6 +398,7 @@ export function buildSidebarDOM() {
         footerContainer.style.display = "block"; // 【核心】：返回列表时恢复底部
         restoreFocus?.();
         container._onListReturn?.();
+        if (reloadList && contentArea.querySelector('.skeleton-container')) triggerLoad();
     };
 
     _onSidebarWindow("comfy-route-view", (e) => {
@@ -466,7 +496,7 @@ export function buildSidebarDOM() {
                 if (kind === 'resource') {
                     view = createView(currentUser,
                         () => { if (activeInlineView === view) hideInlineView(); },
-                        () => { if (activeInlineView === view) { hideInlineView(); triggerLoad(true); } },
+                        () => { if (activeInlineView === view) { hideInlineView(false, { reloadList: false }); triggerLoad(true); } },
                         preparedData, initialType);
                 } else {
                     view = createView(currentUser, preparedData);
@@ -546,7 +576,7 @@ export function buildSidebarDOM() {
         }
         
         // 5. 隐藏可能存在的详情页视图
-        hideInlineView();
+        hideInlineView(false, { reloadList: false });
         
         // 6. 触发加载，传入要展开的 itemId
         currentRenderToken++;
@@ -559,6 +589,7 @@ export function buildSidebarDOM() {
             renderToken: currentRenderToken,
             getRenderToken: getRenderToken,
             isNavigationCurrent: captureListNavigation(),
+            captureNavigation: captureListNavigation,
             force: false,
             expandItemId: itemId  // 新增：要展开的卡片ID
         });
@@ -607,6 +638,7 @@ export function buildSidebarDOM() {
             contentArea: contentArea, currentUser: topNav.getCurrentUser(),
             renderToken: currentRenderToken, getRenderToken: getRenderToken,
             isNavigationCurrent: captureListNavigation(),
+            captureNavigation: captureListNavigation,
             force: forceRefresh
         });
     };
@@ -617,6 +649,17 @@ export function buildSidebarDOM() {
     // 监听子组件请求刷新列表
     _onSidebarWindow("comfy-trigger-sidebar-reload", (e) => { 
         triggerLoad(e.detail?.force ?? false); 
+    });
+
+    // 🌐 恢复联网后静默刷新当前可见榜单：保留已上屏内容；冷却中、详情页或页面隐藏时不触发
+    let lastOnlineRefreshAt = 0;
+    _onSidebarWindow("online", () => {
+        if (sidebarDisposed || activeInlineView || document.hidden) return;
+        if (container.isConnected === false || !isCloudReachable()) return;
+        const now = Date.now();
+        if (now - lastOnlineRefreshAt < 2000) return;
+        lastOnlineRefreshAt = now;
+        triggerLoad(true);
     });
 
     sortContainer.querySelector("#btn-open-publish").onclick = async () => {

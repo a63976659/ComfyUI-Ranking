@@ -1,6 +1,9 @@
 /** 有界文件头检查；仅确认格式/尺寸，不代替浏览器解码和服务端审核。 */
 import { IMAGE_PROCESS } from "../core/全局配置.js";
 
+const ISO_MEDIA_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1']);
+const ISO_MEDIA_CONTAINERS = new Set(['meta', 'iprp', 'ipco']);
+
 export function readImageDimensions(buffer) {
     const b = new Uint8Array(buffer), v = new DataView(buffer);
     const text = (offset, count) => String.fromCharCode(...b.subarray(offset, offset + count));
@@ -44,6 +47,51 @@ export function readImageDimensions(buffer) {
             }
             offset += length;
         }
+    } else if (text(0, 2) === 'BM') {
+        requireBytes(18);
+        const header = v.getUint32(14, true);
+        if (header === 12) { requireBytes(22); width = v.getUint16(18, true); height = v.getUint16(20, true); }
+        else if (header >= 40) { requireBytes(26); width = v.getInt32(18, true); height = Math.abs(v.getInt32(22, true)); }
+        else throw new Error('Invalid BMP header');
+        type = 'image/bmp';
+    } else if (text(4, 4) === 'ftyp') {
+        const ftypSize = v.getUint32(0);
+        if (ftypSize < 16 || ftypSize > b.length) throw new Error('Invalid ftyp box');
+        let avif = false, heif = false;
+        for (let offset = 8; offset + 4 <= ftypSize; offset += 4) {
+            if (offset === 12) continue;
+            const brand = text(offset, 4);
+            if (brand === 'avif' || brand === 'avis') avif = true;
+            else if (ISO_MEDIA_BRANDS.has(brand)) heif = true;
+        }
+        if (!avif && !heif) throw new Error('Unsupported media brand');
+        width = height = 0;
+        const visit = (start, end, depth) => {
+            let offset = start;
+            while (offset + 8 <= end) {
+                const size = v.getUint32(offset), kind = text(offset + 4, 4);
+                let header = 8, boxSize = size;
+                if (size === 1) { if (offset + 16 > end) throw new Error('Truncated image header'); boxSize = Number(v.getBigUint64(offset + 8)); header = 16; }
+                else if (size === 0) boxSize = end - offset;
+                if (!Number.isSafeInteger(boxSize) || boxSize < header) throw new Error('Invalid media box');
+                const boxEnd = offset + boxSize;
+                if (boxEnd > end) {
+                    if (ISO_MEDIA_CONTAINERS.has(kind)) throw new Error('Truncated image header');
+                    return;
+                }
+                if (kind === 'ispe') {
+                    if (boxSize < header + 12) throw new Error('Invalid ispe box');
+                    const w = v.getUint32(offset + header + 4), h = v.getUint32(offset + header + 8);
+                    if (w * h > width * height) { width = w; height = h; }
+                } else if (depth < 3 && ISO_MEDIA_CONTAINERS.has(kind)) {
+                    visit(offset + header + (kind === 'meta' ? 4 : 0), boxEnd, depth + 1);
+                }
+                offset = boxEnd;
+            }
+        };
+        visit(0, b.length, 0);
+        if (!width || !height) throw new Error('Unsupported image or dimensions exceed budget');
+        type = avif ? 'image/avif' : 'image/heif';
     }
     if (!type || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0
         || Math.max(width, height) > IMAGE_PROCESS.MAX_SOURCE_EDGE || width * height > IMAGE_PROCESS.MAX_PIXELS) {
@@ -68,10 +116,6 @@ export async function validateImageFile(file, { signal } = {}) {
             file.slice(0, IMAGE_PROCESS.HEADER_BYTES).arrayBuffer(),
             new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Image header read timed out')), IMAGE_PROCESS.TIMEOUT); })
         ]);
-        const dimensions = readImageDimensions(buffer);
-        if (file.type && file.type !== dimensions.type && !(file.type === 'image/jpg' && dimensions.type === 'image/jpeg')) {
-            throw new Error('Image MIME does not match header');
-        }
-        return dimensions;
+        return readImageDimensions(buffer);
     } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
 }
