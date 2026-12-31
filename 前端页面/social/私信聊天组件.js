@@ -1,4 +1,5 @@
 import { createUnreadBadgeUpdate, validUnreadCount } from "./未读角标工具.js";
+import { observeChatListForSound, resetChatSoundState } from "./私信提示音.js";
 import { api, captureRequestSession, requestCancelManager } from "../core/网络请求API.js";
 import { showToast, showConfirm } from "../components/UI交互提示组件.js";
 import { API, CACHE, UI, PAGINATION, PLACEHOLDERS, normalizeProfileImageUrl } from "../core/全局配置.js";
@@ -40,6 +41,14 @@ const formatRelativeTime = (timestamp) => {
     // 加了兜底反而会把中文量词引回英文界面（同文件下方的 chat.chatting_suffix 同理）
     return `${date.getMonth() + 1}${t('chat.date_month')}${date.getDate()}${t('chat.date_day')} ${String(date.getHours()).padStart(2,'0')}:${String(date.getMinutes()).padStart(2,'0')}`;
 };
+// 会话列表只显示到日期，避免挤占名称空间
+const formatListTime = (timestamp) => {
+    if (!timestamp) return '';
+    const diff = Date.now() - _normalizeTs(timestamp);
+    if (diff < 7 * 86400000) return formatRelativeTime(timestamp);
+    const date = new Date(_normalizeTs(timestamp));
+    return `${date.getMonth() + 1}${t('chat.date_month')}${date.getDate()}${t('chat.date_day')}`;
+};
 // 🚀 P1-5: 超过5分钟则显示时间分隔符
 const TIME_GAP_THRESHOLD = UI.CHAT_TIME_GAP_SECONDS; // 秒
 const shouldShowTimeSeparator = (prevMsg, currMsg) => {
@@ -66,6 +75,11 @@ export function openChatModal(currentUser, targetAccount = null) {
     const container = document.createElement("div");
     // 🔧 自适应高度：flex 填充剩余空间（与主界面保持一致）
     container.classList.add("chat-view");
+    const emptyStateMarkup = (text) => `
+        <div class="chat-empty">
+            <svg class="chat-empty__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 5h16v11H9l-5 4V5Z"/></svg>
+            <p class="chat-empty__text">${escapeHtml(text)}</p>
+        </div>`;
     
     // 🚀 返回按钮位置可调整参数：margin-left 控制右移，margin-top 控制下移
     const topHeader = document.createElement("div");
@@ -106,9 +120,11 @@ export function openChatModal(currentUser, targetAccount = null) {
     
     const messagesArea = document.createElement("div");
     messagesArea.classList.add("chat-messages");
+    messagesArea.innerHTML = emptyStateMarkup(t('chat.select_conversation'));
     
     const inputArea = document.createElement("div");
     inputArea.classList.add("chat-composer");
+    inputArea.hidden = true;
     
     // 🚀 P1-2: 改为 textarea，支持多行输入
     const inputField = document.createElement("textarea");
@@ -119,7 +135,8 @@ export function openChatModal(currentUser, targetAccount = null) {
     // 🚀 P1-2: 自适应高度
     const adjustHeight = () => {
         inputField.style.height = "auto";
-        inputField.style.height = inputField.scrollHeight + "px";
+        inputField.style.height = Math.min(inputField.scrollHeight + 2, 120) + "px";
+        inputField.style.overflowY = inputField.scrollHeight > 120 ? "auto" : "hidden";
     };
     inputField.addEventListener("input", adjustHeight);
     
@@ -142,6 +159,7 @@ export function openChatModal(currentUser, targetAccount = null) {
     let currentChatTarget = null;
     let currentTargetInfo = null;  // 🚀 新增：保存当前聊天对象的完整信息
     let pollTimer = null;           // 🚀 P0-1：消息轮询定时器
+    let pollInFlight = false, pollPending = false, onPollRefresh = null;
 
     let constructing = true, observer, listGeneration = 0, historyGeneration = 0, conversationGeneration = 0;
     let sending = false, readRevision = 0;
@@ -159,12 +177,18 @@ export function openChatModal(currentUser, targetAccount = null) {
     });
     scope.addCleanup(() => {
         clearTimeout(pollTimer); pollTimer = null; observer?.disconnect();
+        if (onPollRefresh) {
+            document.removeEventListener('visibilitychange', onPollRefresh);
+            window.removeEventListener('focus', onPollRefresh);
+            onPollRefresh = null;
+        }
         drafts.clear(); clearTimes.clear(); pendingMessages.clear(); acknowledgedReads.clear(); allMessages = []; currentTargetInfo = null; currentChatTarget = null;
         inputField.value = ''; messagesArea.replaceChildren(); chatListContainer.replaceChildren(); chatHeader.replaceChildren();
         window.dispatchEvent(new CustomEvent('comfy-chat-unread-changed'));
     });
     container._cleanup = cleanup;
-    const options = { noCache: true, componentId, timeout: API.BACKGROUND_TIMEOUT, retries: API.BACKGROUND_RETRIES };
+    // 私信面板请求使用 urgent 优先级，避免被后台刷新/预热请求挤占并发额度
+    const options = { noCache: true, componentId, timeout: API.BACKGROUND_TIMEOUT, retries: API.BACKGROUND_RETRIES, priority: 'urgent' };
     const saveDraft = () => { if (currentChatTarget) drafts.set(currentChatTarget, inputField.value); };
     const restoreDraft = target => { inputField.value = drafts.get(target) || ''; adjustHeight(); };
     const removeLegacy = key => { try { localStorage.removeItem(key); } catch (_) {} };
@@ -183,6 +207,7 @@ export function openChatModal(currentUser, targetAccount = null) {
         const focusedAccount = focused && chatListContainer.contains(focused) ? focused.dataset.account : null;
         const focusedIndex = focusedAccount ? [...chatListContainer.querySelectorAll('.chat-list-item')].indexOf(focused) : -1;
         const oldScrollTop = chatListContainer.scrollTop;
+        const oldScrollLeft = chatListContainer.scrollLeft;
         chatListContainer.innerHTML = "";
         if (list.length === 0) {
             chatListContainer.innerHTML = `<div class="chat-status" role="status">${t('chat.no_conversations')}</div>`;
@@ -195,24 +220,31 @@ export function openChatModal(currentUser, targetAccount = null) {
             const avatar = normalizeProfileImageUrl(chat.avatar) || normalizeProfileImageUrl(chat.target_avatar) || PLACEHOLDERS.AVATAR_SMALL;
             const lastMsg = chat.last_message || "";
             const unread = validUnreadCount(chat.unread_count);
+            const lastTime = chat.last_time ? formatListTime(chat.last_time) : '';
 
             const chatItem = document.createElement("button");
             chatItem.dataset.account = acc;
             chatItem.type = "button"; chatItem.setAttribute("aria-pressed", String(currentChatTarget === acc));
             chatItem.classList.add("chat-list-item");
+            chatItem.classList.toggle("chat-list-item--unread", unread > 0);
             chatItem.innerHTML = `
                 <img class="chat-list-avatar" alt="" src="${escapeHtml(avatar)}">
                 <span class="chat-list-item-body">
-                    <span class="chat-list-item-meta"><span class="chat-list-name">${escapeHtml(name)}</span>
+                    <span class="chat-list-item-meta">
+                        <span class="chat-list-name">${escapeHtml(name)}</span>
+                        ${lastTime ? `<span class="chat-list-time">${escapeHtml(lastTime)}</span>` : ''}
+                    </span>
+                    <span class="chat-list-item-sub">
+                        <span class="chat-list-preview">${escapeHtml(lastMsg) || '@' + escapeHtml(acc)}</span>
                         ${unread > 0 ? `<span class="chat-unread">${unread}</span>` : ''}
                     </span>
-                    <span class="chat-list-preview">${escapeHtml(lastMsg) || '@' + escapeHtml(acc)}</span>
                 </span>
             `;
             chatItem.onclick = () => loadChatHistory(acc, name, avatar);
             chatListContainer.appendChild(chatItem);
         });
         chatListContainer.scrollTop = oldScrollTop;
+        chatListContainer.scrollLeft = oldScrollLeft;
         if (focusedAccount && document.activeElement === document.body) {
             const buttons = [...chatListContainer.querySelectorAll('.chat-list-item')];
             const target = buttons.find(button => button.dataset.account === focusedAccount)
@@ -222,11 +254,13 @@ export function openChatModal(currentUser, targetAccount = null) {
                 const bounds = target.getBoundingClientRect(), viewport = chatListContainer.getBoundingClientRect();
                 if (bounds.top < viewport.top) chatListContainer.scrollTop += bounds.top - viewport.top;
                 else if (bounds.bottom > viewport.bottom) chatListContainer.scrollTop += bounds.bottom - viewport.bottom;
+                if (bounds.left < viewport.left) chatListContainer.scrollLeft += bounds.left - viewport.left;
+                else if (bounds.right > viewport.right) chatListContainer.scrollLeft += bounds.right - viewport.right;
             }
         }
     };
 
-    const loadChatList = async () => {
+    const loadChatList = async (silent = false) => {
         if (!scope.isCurrent()) return [];
         const generation = ++listGeneration;
         const requestedReadRevision = readRevision;
@@ -234,13 +268,15 @@ export function openChatModal(currentUser, targetAccount = null) {
             const res = await api.getChatList(currentUser.account, options);
             if (!scope.isCurrent() || generation !== listGeneration) return [];
             if (res?.status !== 'success' || !Array.isArray(res.data)) throw new Error('Invalid chat list');
-            const list = res.data.filter(chat => chat && typeof chat === 'object' && !Array.isArray(chat)
-                && typeof (chat.target_account || chat.account || chat.receiver || chat.sender) === 'string')
+            const rawList = res.data.filter(chat => chat && typeof chat === 'object' && !Array.isArray(chat)
+                && typeof (chat.target_account || chat.account || chat.receiver || chat.sender) === 'string');
+            observeChatListForSound(currentUser.account, rawList);
+            const list = rawList
                 .map(chat => (acknowledgedReads.get(chat.target_account || chat.account || chat.receiver || chat.sender) || 0) > requestedReadRevision
                     ? { ...chat, unread_count: 0 } : chat);
             renderChatList(list); return list;
         } catch (_) {
-            if (scope.isCurrent() && generation === listGeneration) showToast(t('chat.load_list_failed'), 'error');
+            if (scope.isCurrent() && generation === listGeneration && !silent) showToast(t('chat.load_list_failed'), 'error');
             return [];
         }
     };
@@ -260,6 +296,7 @@ export function openChatModal(currentUser, targetAccount = null) {
         const visibleMsgs = msgs.slice(startIdx);
 
         messagesArea.innerHTML = "";
+        if (visibleMsgs.length === 0) messagesArea.innerHTML = emptyStateMarkup(t('chat.empty_messages'));
         const myAvatar = normalizeProfileImageUrl(currentUser.avatar) || normalizeProfileImageUrl(currentUser.avatarDataUrl) || PLACEHOLDERS.AVATAR_SMALL;
         const otherAvatar = normalizeProfileImageUrl(targetAvatar) || PLACEHOLDERS.AVATAR_SMALL;
 
@@ -346,7 +383,7 @@ export function openChatModal(currentUser, targetAccount = null) {
     const loadChatHistory = async (targetAccount, targetName, targetAvatar) => {
         if (!scope.isCurrent() || typeof targetAccount !== 'string' || !targetAccount || targetAccount === 'undefined') return;
         const switched = currentChatTarget !== targetAccount;
-        if (switched) { saveDraft(); conversationGeneration++; currentDisplayCount = PAGE_SIZE; allMessages = []; messagesArea.replaceChildren(); }
+        if (switched) { saveDraft(); conversationGeneration++; currentDisplayCount = PAGE_SIZE; allMessages = []; messagesArea.innerHTML = `<div class="chat-status" role="status">${escapeHtml(t('common.loading'))}</div>`; }
         currentChatTarget = targetAccount;
         chatListContainer.querySelectorAll(".chat-list-item").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.account === targetAccount)));
         const generation = ++historyGeneration;
@@ -367,6 +404,7 @@ export function openChatModal(currentUser, targetAccount = null) {
         `;
         // 🚀 显示顶部的清空消息按钮
         clearBtnTop.hidden = false;
+        inputArea.hidden = false;
         
         // 🚀 P2-1: 点击头像跳转个人资料
         const avatarEl = chatHeader.querySelector("#chat-target-avatar");
@@ -406,7 +444,10 @@ export function openChatModal(currentUser, targetAccount = null) {
             renderMsgs(messages, avatar);
             acknowledgedReads.set(targetAccount, ++readRevision);
             for (const button of chatListContainer.querySelectorAll('.chat-list-item')) {
-                if (button.dataset.account === targetAccount) button.querySelector('.chat-unread')?.remove();
+                if (button.dataset.account === targetAccount) {
+                    button.querySelector('.chat-unread')?.remove();
+                    button.classList.remove('chat-list-item--unread');
+                }
             }
             window.dispatchEvent(new CustomEvent('comfy-chat-unread-changed'));
         } catch (_) {
@@ -418,6 +459,49 @@ export function openChatModal(currentUser, targetAccount = null) {
             retry.onclick = () => { if (current()) void loadChatHistory(targetAccount, targetName, targetAvatar); };
             messagesArea.appendChild(retry);
         }
+    };
+
+    // 🔄 增量轮询：仅拉取上次消息时间之后的新消息，按 id 合并去重；失败保持现有内容且不弹错
+    const pollChatHistory = async (targetAccount, targetName, targetAvatar) => {
+        if (!scope.isCurrent() || currentChatTarget !== targetAccount) return;
+        if (!allMessages.length) { await loadChatHistory(targetAccount, targetName, targetAvatar); return; }
+        const lastSeconds = allMessages.reduce((max, msg) => {
+            const normalized = _normalizeTs(msg.created_at);
+            return Number.isFinite(normalized) ? Math.max(max, normalized / 1000) : max;
+        }, 0);
+        const generation = historyGeneration;
+        const current = () => scope.isCurrent() && currentChatTarget === targetAccount && generation === historyGeneration;
+        try {
+            const res = await api.getChatHistory(currentUser.account, targetAccount, {
+                ...options, componentId: `${componentId}-history`, since: lastSeconds,
+            });
+            if (!current()) return;
+            if (res?.status !== 'success' || !Array.isArray(res.data)) return;
+            const clearTime = clearTimes.get(targetAccount) || 0;
+            const incoming = res.data.filter(msg => msg && typeof msg === 'object' && typeof msg.content === 'string'
+                && Number.isFinite(msg.created_at) && Number.isFinite(new Date(_normalizeTs(msg.created_at)).getTime())
+                && _normalizeTs(msg.created_at) > clearTime
+                && ((msg.sender === currentUser.account && msg.receiver === targetAccount)
+                    || (msg.sender === targetAccount && msg.receiver === currentUser.account)));
+            if (!incoming.length) return;
+            const merged = new Map();
+            for (const msg of [...allMessages, ...incoming]) {
+                const key = typeof msg.id === 'string' && msg.id ? `id:${msg.id}`
+                    : `${msg.sender}|${msg.receiver}|${_normalizeTs(msg.created_at)}|${msg.content}`;
+                if (!merged.has(key)) merged.set(key, msg);
+            }
+            if (merged.size <= allMessages.length) return;
+            const nextMessages = [...merged.values()].sort((a, b) => _normalizeTs(a.created_at) - _normalizeTs(b.created_at));
+            renderMsgs(nextMessages, targetAvatar || currentTargetInfo?.avatar);
+            acknowledgedReads.set(targetAccount, ++readRevision);
+            for (const button of chatListContainer.querySelectorAll('.chat-list-item')) {
+                if (button.dataset.account === targetAccount) {
+                    button.querySelector('.chat-unread')?.remove();
+                    button.classList.remove('chat-list-item--unread');
+                }
+            }
+            window.dispatchEvent(new CustomEvent('comfy-chat-unread-changed'));
+        } catch (_) {}
     };
 
     // 🚀 P0-2：发送消息带输入校验
@@ -476,14 +560,27 @@ export function openChatModal(currentUser, targetAccount = null) {
     // 聊天面板打开时使用更短的 CHAT_INTERVAL（未配置时沿用全局 INTERVAL）。
     const poll = async () => {
         if (!scope.isCurrent()) return;
-        if (!document.hidden) {
-            const list = await loadChatList();
-            if (scope.isCurrent() && currentChatTarget && list.some(chat => (chat.target_account || chat.account || chat.receiver || chat.sender) === currentChatTarget
-                && validUnreadCount(chat.unread_count) > 0)) {
-                await loadChatHistory(currentChatTarget, currentTargetInfo?.name, currentTargetInfo?.avatar);
+        if (pollInFlight) { pollPending = true; return; }
+        pollInFlight = true;
+        try {
+            if (!document.hidden) {
+                const list = await loadChatList(true);
+                if (scope.isCurrent() && currentChatTarget && list.some(chat => (chat.target_account || chat.account || chat.receiver || chat.sender) === currentChatTarget
+                    && validUnreadCount(chat.unread_count) > 0)) {
+                    await pollChatHistory(currentChatTarget, currentTargetInfo?.name, currentTargetInfo?.avatar);
+                }
             }
-        }
-        if (scope.isCurrent()) pollTimer = setTimeout(poll, chatPollInterval());
+        } catch (_) {}
+        finally { pollInFlight = false; }
+        if (!scope.isCurrent()) return;
+        if (pollPending) { pollPending = false; pollTimer = setTimeout(poll, 0); return; }
+        pollTimer = setTimeout(poll, chatPollInterval());
+    };
+    const refreshPoll = () => {
+        if (!scope.isCurrent() || document.hidden) return;
+        clearTimeout(pollTimer); pollTimer = null;
+        if (pollInFlight) { pollPending = true; return; }
+        void poll();
     };
     window.dispatchEvent(new CustomEvent('comfy-route-view', { detail: { view: container } }));
     constructing = false;
@@ -491,7 +588,12 @@ export function openChatModal(currentUser, targetAccount = null) {
     observer = new MutationObserver(() => { if (!container.isConnected) cleanup(); });
     observer.observe(document.body, { childList: true, subtree: true });
     void loadChatList();
-    if (CACHE.MESSAGE_POLL?.ENABLED) pollTimer = setTimeout(poll, chatPollInterval());
+    if (CACHE.MESSAGE_POLL?.ENABLED) {
+        onPollRefresh = () => refreshPoll();
+        document.addEventListener('visibilitychange', onPollRefresh);
+        window.addEventListener('focus', onPollRefresh);
+        pollTimer = setTimeout(poll, chatPollInterval());
+    }
     if (targetAccount) void loadChatHistory(targetAccount, targetAccount, null);
     else {
         try {
@@ -507,7 +609,8 @@ export function openChatModal(currentUser, targetAccount = null) {
 //    与 loadUnreadCount(通知中心) 保持一致的写法：从传入按钮内查询徽标元素并回写。
 export async function loadChatUnreadCount(currentUser, chatBtn, options = {}) {
     const update = createUnreadBadgeUpdate(chatBtn, '#chat-unread-badge', currentUser?.account);
-    if (!currentUser?.account || !chatBtn?.querySelector("#chat-unread-badge")) return 0;
+    if (!currentUser?.account) { resetChatSoundState(); return 0; }
+    if (!chatBtn?.querySelector("#chat-unread-badge")) return 0;
     try {
         const res = await api.getChatList(currentUser.account, options);
         if (res?.status !== "success" || !Array.isArray(res.data)
@@ -516,6 +619,7 @@ export async function loadChatUnreadCount(currentUser, chatBtn, options = {}) {
         const total = list.reduce((sum, chat) => Math.min(Number.MAX_SAFE_INTEGER,
             sum + validUnreadCount(chat?.unread_count)), 0);
         if (!update.isCurrent()) return 0;
+        observeChatListForSound(currentUser.account, list);
         update.render(total); return total;
     } catch (_) { return 0; }
 }

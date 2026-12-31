@@ -11,7 +11,7 @@
 // ==========================================
 
 import { createPublishFieldErrors } from "../market/发布字段错误.js";
-import { bindPublishFilePicker, setPublishFilePickerAction, bindPublishImageDrop } from "../market/发布文件选择可访问性.js";
+import { bindPublishFilePicker, setPublishFilePickerAction, bindPublishDropZone, publishFileKind } from "../market/发布文件选择可访问性.js";
 import { compressPublishImage as compressImage, capturePublishVideoFrame } from "../market/有界图片处理.js";
 import { api } from "../core/网络请求API.js";
 import { showToast, showConfirm } from "../components/UI交互提示组件.js";
@@ -1454,9 +1454,8 @@ export function createPublishPromptView(currentUser, editPromptData = null) {
         const file = e.target.files?.[0];
         if (!file) return;
 
-        const validTypes = ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/x-m4a', 'audio/ogg'];
         const validExts = ['.mp3', '.wav', '.m4a', '.ogg'];
-        const isValidType = validTypes.includes(file.type) || validExts.some(ext => file.name.toLowerCase().endsWith(ext));
+        const isValidType = validExts.some(ext => file.name.toLowerCase().endsWith(ext));
         if (!isValidType) {
             showToast(t('post.error_audio_format'), "warning");
             audioInput.value = '';
@@ -1772,8 +1771,28 @@ export function createPublishPromptView(currentUser, editPromptData = null) {
     loadCategories();
     loadRecommendTags();
 
-    scope.addCleanup(bindPublishImageDrop(imageSection, imagesInput, files => { void addImageFiles(files); },
-        () => scope.isCurrent() && !submitBtn.disabled && !imageSelectionController && !manualCoverController, scope.confirmationSignal));
+    scope.addCleanup(bindPublishDropZone(container, [
+        {
+            accept: file => publishFileKind(file) === 'video',
+            canAccept: () => scope.isCurrent() && promptType !== 'image' && !videoInput.disabled && !submitBtn.disabled,
+            onFiles: files => { void Promise.resolve(videoInput.onchange({ target: { files: [files[0]] } })).catch(() => {}); },
+        },
+        {
+            accept: file => publishFileKind(file) === 'audio',
+            canAccept: () => scope.isCurrent() && promptType === 'music' && !audioInput.disabled && !submitBtn.disabled,
+            onFiles: files => { audioInput.onchange({ target: { files: [files[0]] } }); },
+        },
+        {
+            accept: file => publishFileKind(file) === 'image',
+            canAccept: () => scope.isCurrent() && promptType !== 'video' && !imagesInput.disabled && !submitBtn.disabled && !imageSelectionController && !manualCoverController,
+            onFiles: files => { void addImageFiles(files); },
+        },
+        {
+            accept: file => publishFileKind(file) === 'image',
+            canAccept: () => scope.isCurrent() && promptType !== 'image' && !coverInput.disabled && !submitBtn.disabled && !manualCoverController && !imageSelectionController,
+            onFiles: files => { void Promise.resolve(coverInput.onchange({ target: { files: [files[0]] } })).catch(() => {}); },
+        },
+    ], scope.confirmationSignal));
     scope.addCleanup(bindPublishFilePicker(imagesPreview, imagesInput, t('post.upload_images'), scope.confirmationSignal));
     scope.addCleanup(bindPublishFilePicker(videoPreviewArea, videoInput, t('post.upload_video'), scope.confirmationSignal));
     coverInput.setAttribute('aria-label', t('post.upload_cover'));

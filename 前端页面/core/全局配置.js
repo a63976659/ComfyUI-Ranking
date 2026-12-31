@@ -43,6 +43,11 @@ export const API = {
     TIMEOUT: 30000,
     VIDEO_UPLOAD_TIMEOUT: 300000,
     VIDEO_UPLOAD_RESPONSE_MAX_CHARS: 65536,
+    // 大文件分块上传（秒传/断点续传/并发分块）；阈值以下或无法计算摘要时保持单请求
+    UPLOAD_CHUNK_THRESHOLD: 8 * 1024 * 1024,
+    UPLOAD_CHUNK_CONCURRENCY: 3,
+    UPLOAD_CHUNK_RETRIES: 2,
+    UPLOAD_CHUNK_TIMEOUT: 60000,
     LOCAL_CACHE_STATS_TIMEOUT: 10000,
     LOCAL_CACHE_CLEAR_TIMEOUT: 60000,
     LOCAL_CACHE_RESPONSE_MAX_BYTES: 8192,
@@ -157,6 +162,7 @@ export const PUBLISH_MEDIA_LIMITS = Object.freeze({
     MAX_IMAGES: 9,
     IMAGE_MAX_EDGE: 1920,
     IMAGE_QUALITY: 0.85,
+    WORKFLOW_JSON_MAX_BYTES: 50 * 1024 * 1024,
     POST_AUDIO_UPLOAD_TYPE: 'post_music_audio',
     POST_AUDIO_MAX_BYTES: 100 * 1024 * 1024,
     POST_AUDIO_EXTENSIONS: Object.freeze(['mp3', 'wav', 'm4a', 'ogg']),
@@ -283,9 +289,10 @@ export const CACHE = {
 
     // 🚀 新增：消息轮询配置
     MESSAGE_POLL: {
-        INTERVAL: 30 * 1000,     // 顶部导航未读轮询间隔：30秒
-        CHAT_INTERVAL: 10 * 1000, // 聊天面板打开时的轮询间隔：10秒
-        ENABLED: true             // 是否启用定时检查
+        INTERVAL: 30 * 1000,          // 顶部导航通知未读轮询间隔：30秒
+        CHAT_UNREAD_INTERVAL: 5 * 1000, // 顶部导航私信未读轮询间隔：5秒（同时驱动新私信提示音）
+        CHAT_INTERVAL: 3 * 1000,      // 聊天面板打开时的轮询间隔：3秒
+        ENABLED: true                 // 是否启用定时检查
     }
 };
 
@@ -378,7 +385,7 @@ export const UI = {
 
     CHAT_MAX_MSG_LENGTH: 1000,
     CHAT_TIME_GAP_SECONDS: 5 * 60,
-    MAX_DISPUTE_EVIDENCE: 6,
+    MAX_DISPUTE_EVIDENCE: 9,
     RECHARGE_POLL_INTERVAL: 3000,
     RECHARGE_POLL_LIMIT: 100,
     RECHARGE_QR_MAX_BYTES: 2048,
@@ -1015,7 +1022,7 @@ export default {
 export const PROMPT_LIMITS = Object.freeze({ MAX_PRICE: 10000 });
 
 // 任务定价边界，与云端 task_publication/task_terms 对应。
-export const TASK_LIMITS = Object.freeze({ MAX_PRICE: 2147483647, MAX_REFERENCE_IMAGES: 6, DEPOSIT_RATIOS: Object.freeze([10, 20, 30, 50]), TIP_AMOUNTS: Object.freeze([10, 50, 100, 500]) });
+export const TASK_LIMITS = Object.freeze({ MAX_PRICE: 2147483647, MAX_REFERENCE_IMAGES: 9, DEPOSIT_RATIOS: Object.freeze([10, 20, 30, 50]), TIP_AMOUNTS: Object.freeze([10, 50, 100, 500]) });
 
 
 export const TYPE_RULES = {
@@ -1048,6 +1055,7 @@ const DEFAULT_SETTINGS = {
     showCreatorBanner: true,  // 创作者卡片显示背景图
     enableAnimations: true,   // ✨ 榜单切换动画
     enableSoundEffects: true, // 🔊 动画音效
+    enableMessageSound: true, // 🔔 私信提示音
     language: 'zh-CN',        // 🌐 界面语言
     cacheExpireSeconds: 7200, // ⏱️ 缓存刷新间隔（秒），默认2小时
     // 🚀 后续可扩展更多设置项

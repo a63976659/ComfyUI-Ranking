@@ -29,6 +29,126 @@ function publicationHeaders(options) {
     return { 'Idempotency-Key': options.publicationId };
 }
 
+// 上传成功信封与错误分类：分块路径仅在端点缺失或传输/5xx 故障时回退单请求
+const UPLOAD_PROPAGATED_STATUS = new Set([400, 401, 403, 409, 413, 429]);
+
+function uploadResponseOk(value) {
+    return !!value && typeof value === 'object' && value.status === 'success' && value.success !== false;
+}
+
+function uploadBytesHex(buffer) {
+    let out = '';
+    const bytes = new Uint8Array(buffer);
+    for (let index = 0; index < bytes.length; index++) out += bytes[index].toString(16).padStart(2, '0');
+    return out;
+}
+
+async function uploadSha256(data) {
+    const subtle = globalThis.crypto && globalThis.crypto.subtle;
+    if (!subtle || typeof subtle.digest !== 'function') return null;
+    try { return uploadBytesHex(await subtle.digest('SHA-256', data)); } catch (_) { return null; }
+}
+
+function uploadFallbackable(error) {
+    if (!error || error.isCancelled) return false;
+    const status = error.status;
+    return typeof status !== 'number' || status === 404 || status === 405 || status >= 500;
+}
+
+function uploadRetryable(error) {
+    if (!error || error.isCancelled) return false;
+    const status = error.status;
+    return typeof status !== 'number' || status >= 500;
+}
+
+function uploadDelay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+async function uploadFileChunked(file, fileType, timeout, uploadRequestId) {
+    const threshold = API.UPLOAD_CHUNK_THRESHOLD;
+    if (!(typeof threshold === 'number' && threshold > 0) || !file
+        || typeof file.slice !== 'function' || typeof file.arrayBuffer !== 'function'
+        || typeof file.name !== 'string' || !Number.isSafeInteger(file.size) || !(file.size > threshold)) return null;
+    let digest;
+    try { digest = await uploadSha256(await file.arrayBuffer()); } catch (_) { return null; }
+    if (!digest) return null;
+    let check;
+    try {
+        check = await request("/api/upload/check", { method: "POST", timeout, retries: 0,
+            headers: { "Idempotency-Key": uploadRequestId },
+            body: { file_type: fileType, filename: file.name, size: file.size, sha256: digest } });
+    } catch (error) {
+        if (uploadFallbackable(error)) return null;
+        throw error;
+    }
+    if (uploadResponseOk(check) && typeof check.url === 'string' && check.url) return { status: "success", url: check.url };
+    if (!uploadResponseOk(check) || typeof check.upload_id !== 'string'
+        || !Number.isSafeInteger(check.chunk_size) || check.chunk_size <= 0
+        || !Number.isSafeInteger(check.total_chunks) || check.total_chunks <= 0) return null;
+    const uploadId = check.upload_id;
+    const chunkSize = check.chunk_size;
+    const totalChunks = check.total_chunks;
+    const uploaded = new Set(Array.isArray(check.uploaded)
+        ? check.uploaded.filter(index => Number.isSafeInteger(index) && index >= 0 && index < totalChunks) : []);
+    const pending = [];
+    for (let index = 0; index < totalChunks; index++) if (!uploaded.has(index)) pending.push(index);
+    const concurrency = Math.max(1, Math.min(Number(API.UPLOAD_CHUNK_CONCURRENCY) || 1, 6));
+    const retries = Math.max(0, Math.min(Number(API.UPLOAD_CHUNK_RETRIES) || 0, 5));
+    const chunkTimeout = Number(API.UPLOAD_CHUNK_TIMEOUT) > 0 ? Number(API.UPLOAD_CHUNK_TIMEOUT) : 60000;
+    const sendChunk = async index => {
+        const start = index * chunkSize;
+        const end = Math.min(start + chunkSize, file.size);
+        const blob = file.slice(start, end);
+        const chunkDigest = await uploadSha256(await blob.arrayBuffer());
+        if (!chunkDigest) {
+            const error = new Error('Upload chunk hash unavailable');
+            error.chunkFallback = true;
+            throw error;
+        }
+        const form = new FormData();
+        form.append("upload_id", uploadId);
+        form.append("index", String(index));
+        form.append("sha256", chunkDigest);
+        form.append("file", blob, `chunk_${index}`);
+        for (let attempt = 0; ; attempt++) {
+            try {
+                const result = await request("/api/upload/chunk", { method: "POST", body: form, timeout: chunkTimeout, retries: 0 });
+                if (!uploadResponseOk(result)) {
+                    const error = new Error('Upload chunk failed');
+                    error.status = 502;
+                    throw error;
+                }
+                return;
+            } catch (error) {
+                if (error.chunkFallback || !uploadRetryable(error) || attempt >= retries) throw error;
+                await uploadDelay(400 * (attempt + 1));
+            }
+        }
+    };
+    let failed = null;
+    const workers = Array.from({ length: Math.min(concurrency, pending.length) }, async () => {
+        while (!failed && pending.length) {
+            const index = pending.shift();
+            try { await sendChunk(index); }
+            catch (error) { failed = failed || error; }
+        }
+    });
+    await Promise.all(workers);
+    if (failed) {
+        if (failed.chunkFallback || uploadFallbackable(failed)) return null;
+        throw failed;
+    }
+    let complete;
+    try {
+        complete = await request("/api/upload/complete", { method: "POST", timeout, retries: 0,
+            headers: { "Idempotency-Key": uploadRequestId }, body: { upload_id: uploadId } });
+    } catch (error) {
+        if (uploadFallbackable(error)) return null;
+        throw error;
+    }
+    if (!uploadResponseOk(complete)) throw new Error('Upload complete failed');
+    return { status: "success", url: complete.url };
+}
+
 // ============== 业务 API 导出 ==============
 const api = {
     async sendVerifyCode(contact, type, actionType, account = null) { return request("/api/users/send_code", { method: "POST", body: { contact, contact_type: type, action_type: actionType, account } }); },
@@ -100,10 +220,16 @@ const api = {
         return response;
     },
     async uploadFile(file, fileType, timeout = 120000) {
+        const uploadRequestId = createTipRequestId();
+        try {
+            const chunked = await uploadFileChunked(file, fileType, timeout, uploadRequestId);
+            if (chunked) return chunked;
+        } catch (error) {
+            if (error && (error.isCancelled || UPLOAD_PROPAGATED_STATUS.has(error.status))) throw error;
+        }
         const formData = new FormData();
         formData.append("file", file);
         formData.append("file_type", fileType);
-        const uploadRequestId = createTipRequestId();
         return request("/api/upload", { method: "POST", body: formData, timeout, retries: 0,
             headers: { "Idempotency-Key": uploadRequestId } });
     },
@@ -146,7 +272,11 @@ const api = {
         return request(path, { method: "POST", body, retries: 0 });
     },
     async getChatList(account, options = {}) { return request(`/api/chats/${account}`, options); },
-    async getChatHistory(account, targetAccount, options = {}) { return request(`/api/chats/${account}/${targetAccount}`, options); },
+    async getChatHistory(account, targetAccount, options = {}) {
+        const { since, ...requestOptions } = options;
+        const suffix = typeof since === 'number' && Number.isFinite(since) && since >= 0 ? `?since=${since}` : '';
+        return request(`/api/chats/${account}/${targetAccount}${suffix}`, requestOptions);
+    },
     async getWallet(account, options = {}) { return request(`/api/wallet/${account}`, options); },
 
     // 🛒 获取用户购买记录（从云端 ownerships 表）
