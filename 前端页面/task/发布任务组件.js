@@ -74,7 +74,7 @@ async function _processTaskImages(selectedImages, publishBtn, isCurrent = () => 
                 if (!isCurrent()) return null;
                 const res = await api.uploadFile(processedFile, "task");
                 if (!isCurrent()) return null;
-                if (res?.status !== 'success' || typeof res.url !== 'string' || !res.url.trim()) {
+                if (res?.status !== 'success' || res.success === false || typeof res.url !== 'string' || !res.url.trim()) {
                     throw new Error('Unconfirmed task image upload');
                 }
                 referenceImages.push(res.url);
@@ -490,7 +490,7 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
                 saveAttempted = true;
                 const result = await api.updateTask(editTaskData.id, updateData);
                 if (!scope.isCurrent()) return;
-                if (result?.status !== 'success') throw new Error('Unconfirmed task update');
+                if (result?.status !== 'success' || result.success === false) throw new Error('Unconfirmed task update');
                 committed = true;
                 
                 showToast(t('task.edit_success'), "success");
@@ -510,7 +510,7 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
                     publisher: account
                 });
                 if (!scope.isCurrent()) return;
-                if (result?.status !== 'success' || typeof result.data?.id !== 'string' || !result.data.id.trim()) {
+                if (result?.status !== 'success' || result.success === false || typeof result.data?.id !== 'string' || !result.data.id.trim()) {
                     throw new Error('Unconfirmed task publication');
                 }
                 committed = true;
@@ -528,9 +528,13 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
         } catch (err) {
             if (!scope.isCurrent() || committed) return;
             console.error(isEditMode ? "修改任务失败" : "发布任务失败");
-            outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
-            showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : (isEditMode ? 'task.edit_failed' : 'task.publish_failed')),
-                outcomeUnknown ? 'warning' : 'error');
+            if (!saveAttempted && err?.status === 429) {
+                showToast(t('publish.upload_rate_limited'), 'error');
+            } else {
+                outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
+                showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : (isEditMode ? 'task.edit_failed' : 'task.publish_failed')),
+                    outcomeUnknown ? 'warning' : 'error');
+            }
         } finally {
             if (!scope.isCurrent()) return;
             scope.finish(committed, outcomeUnknown);

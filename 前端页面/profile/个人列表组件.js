@@ -3,7 +3,7 @@ import { api } from "../core/网络请求API.js";
 import { getPromptPriceState } from "../prompt/价格校验.js";
 import { createItemCard } from "../market/列表卡片组件.js";
 import { getAcquiredItems } from "../market/资源安装引擎.js";
-import { showToast } from "../components/UI交互提示组件.js";
+import { showToast, showConfirm } from "../components/UI交互提示组件.js";
 import { t, tIfExists, getLanguage } from "../components/用户体验增强.js";
 import { PLACEHOLDERS, PAGINATION, CACHE, API, getCachedProfile, getProfileWithSWR } from "../core/全局配置.js";
 import { beginProfileListView, normalizeProfileItems, normalizeCollectedProfile, profileItemsFromResponse, readProfileListCache, writeProfileListCache } from './个人列表缓存.js';
@@ -853,6 +853,10 @@ function createTransactionCard(tx) {
                 detailLine = `⏳ ${t('tx.withdraw_pending')}`;
             } else if (tx.withdraw_status === 'completed') {
                 detailLine = `✅ ${t('tx.withdraw_completed')}`;
+            } else if (tx.withdraw_status === 'cancelled') {
+                detailLine = `🚫 ${t('tx.withdraw_cancelled')}`;
+            } else if (tx.withdraw_status === 'rejected') {
+                detailLine = `❌ ${t('tx.withdraw_rejected')}`;
             }
             break;
             
@@ -926,6 +930,11 @@ function createTransactionCard(tx) {
             // 提现手续费
             description = t('tx.withdraw_fee_desc');
             break;
+
+        case 'WITHDRAW_REVERSAL':
+        case 'WITHDRAW_FEE_REVERSAL':
+            description = tx.description || '';
+            break;
             
         default:
             description = tx.description || tx.item_title || '';
@@ -985,6 +994,35 @@ function createTransactionCard(tx) {
             </div>
         `;
     }
+
+    if (tx.tx_type === 'WITHDRAW' && tx.withdraw_status === 'pending' && tx.tx_id) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'profile-transaction-card__cancel';
+        cancelBtn.textContent = t('tx.cancel_withdrawal');
+        cancelBtn.onclick = async () => {
+            if (cancelBtn.disabled) return;
+            cancelBtn.disabled = true;
+            try {
+                const confirmed = await showConfirm(t('tx.cancel_withdraw_confirm'), {
+                    title: t('tx.cancel_withdrawal'),
+                    type: 'warning'
+                });
+                if (!confirmed) { cancelBtn.disabled = false; return; }
+                cancelBtn.textContent = t('tx.cancelling');
+                const res = await api.cancelWithdrawal(tx.tx_id);
+                if (res?.status !== 'success' || res.success === false) throw new Error('unconfirmed withdrawal cancel');
+                tx.withdraw_status = res.withdraw_status || 'cancelled';
+                showToast(t('tx.cancel_withdraw_success'), 'success');
+                txDiv.replaceWith(createTransactionCard(tx));
+            } catch (e) {
+                cancelBtn.disabled = false;
+                cancelBtn.textContent = t('tx.cancel_withdrawal');
+                showToast(t('tx.cancel_withdraw_failed'), 'error');
+            }
+        };
+        txDiv.appendChild(cancelBtn);
+    }
     
     return txDiv;
 }
@@ -1009,7 +1047,9 @@ function getTransactionTypeConfig(txType) {
         'RECHARGE': { icon: '💰', title: t('tx.recharge') },
         'REFUND': { icon: '↩️', title: t('tx.refund') },
         'SALE_REFUND': { icon: '↩️', title: t('tx.sale_refund') },
-        'WITHDRAW_FEE': { icon: '💸', title: t('tx.withdraw_fee') }
+        'WITHDRAW_FEE': { icon: '💸', title: t('tx.withdraw_fee') },
+        'WITHDRAW_REVERSAL': { icon: '↩️', title: t('tx.withdraw_reversal') },
+        'WITHDRAW_FEE_REVERSAL': { icon: '↩️', title: t('tx.withdraw_fee_reversal') }
     };
     
     return configs[txType] || { icon: '💰', title: txType };

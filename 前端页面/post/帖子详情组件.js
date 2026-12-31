@@ -9,7 +9,7 @@
 //   - 打赏等级工具.js (打赏榜单)
 // ==========================================
 
-import { api, proxyImages, captureRequestSession, requestCancelManager } from "../core/网络请求API.js";
+import { api, createTipRequestId, proxyImages, captureRequestSession, requestCancelManager } from "../core/网络请求API.js";
 import { showToast } from "../components/UI交互提示组件.js";
 import { getCoverSandboxHTML, setupImageSandboxEvents, cleanupImageSandbox } from "../components/图片沙盒组件.js";
 import { getVideoPlayerHTML, setupVideoPlayerEvents, cleanupVideoPlayer } from "../components/视频播放器组件.js";
@@ -17,7 +17,7 @@ import { renderTipLevelHTML } from "../components/打赏等级工具.js";
 import { openOtherUserProfileModal } from "../profile/个人中心视图.js";
 import { t } from "../components/用户体验增强.js";
 import { PLACEHOLDERS, getCachedProfile, getProfileWithSWR, normalizeProfileImageUrl, IS_WEB_MODE, API, CACHE } from "../core/全局配置.js";
-import { removeCache, findInListCache } from "../components/性能优化工具.js";
+import { removeCache, findInListCache, getListRefreshFailureMessage } from "../components/性能优化工具.js";
 import { globalModal } from "../components/全局弹窗管理器.js";
 import { recordView, handleToggleLike, handleToggleFavorite, renderTipBoardHTML as renderCommonTipBoardHTML, escapeHtml, formatTime } from "../components/互动工具函数.js";  // 🧹 P2归一：局部 formatTime 已移除
 import { createRatingStars, isValidRatingResponse } from "../social/评论与互动组件.js";
@@ -159,10 +159,12 @@ async function loadPostDetail(container, postId, currentUser) {
     
     let post = null;
     let fromCache = false;
+    let cacheFallbackError = null;
     
     try {
         const res = await api.getPostDetail(postId, { ...context.readOptions, noCache: false });
         if (!current()) return;
+        if (res?.status !== "success" || res.success === false) throw new Error();
         post = res.data;
         if (!post || typeof post !== "object" || Array.isArray(post) || post.id !== postId) post = null;
     } catch (err) {
@@ -170,9 +172,9 @@ async function loadPostDetail(container, postId, currentUser) {
         // 📴 从列表缓存回退
         const cached = findInListCache("PostsCache_", postId);
         if (cached) {
-
             post = cached;
             fromCache = true;
+            cacheFallbackError = err;
         }
     }
     
@@ -399,9 +401,7 @@ async function loadPostDetail(container, postId, currentUser) {
         loadComments(contentArea, postId, currentUser);
         
         if (fromCache) {
-            // 🔧 改用统一提示组件 + 词典：原为手写 div（无动画、不排队、不避重叠）且文案硬编码中文；
-            // 原文「展示的是缓存的数据」与已有词条 feedback.cache_fallback 语义一致，直接复用避免重复建键
-            showToast(t('feedback.cache_fallback'), 'warning');
+            showToast(getListRefreshFailureMessage(cacheFallbackError, t, 'feedback.load_failed_cached'), 'warning');
         } else {
             // 👀 记录浏览量（fire-and-forget，不阻塞渲染）
             recordPostView(contentArea, postId);
@@ -494,7 +494,7 @@ async function showTipDialog(post, currentUser, container) {
     try {
         const res = await api.getWallet(currentUser.account, { ...context.readOptions, componentId: walletComponentId });
         if (!current()) return;
-        if (res?.status !== "success" || !Number.isSafeInteger(res.balance) || res.balance < 0) throw new Error();
+        if (res?.status !== "success" || res.success === false || !Number.isSafeInteger(res.balance) || res.balance < 0) throw new Error();
         balance = res.balance;
     } catch (_) {
         if (current()) { globalModal.closeModal(modal); showToast(t('common.error'), "error"); }
@@ -532,16 +532,24 @@ async function showTipDialog(post, currentUser, container) {
             try {
                 submitted = true;
                 content.querySelectorAll(".tip-amount").forEach(button => { button.disabled = true; });
-                const res = await api.tipPost(post.id, amount, false);
+                const requestId = btn.dataset.requestId || (btn.dataset.requestId = createTipRequestId());
+                const res = await api.tipPost(post.id, amount, false, requestId);
                 if (!isCurrent(container)) return;
-                if (res?.status !== "success") throw new Error();
+                if (res?.status !== "success" || res.success === false) throw new Error();
                 context.tipPending = false;
                 showToast(t('post.tip_success', { amount }), "success");
                 globalModal.closeModal(modal);
                 // 刷新页面
                 loadPostDetail(container.parentElement, post.id, currentUser);
             } catch (err) {
-                if (isCurrent(container)) showToast(t('post.tip_failed'), "error");
+                if (isCurrent(container)) {
+                    if (err?.status === 429) {
+                        submitted = false;
+                        content.querySelectorAll(".tip-amount").forEach(button => { button.disabled = false; });
+                        showToast(t(err?.code === 'request_body_busy' && err?.requestBodyRejected === true
+                            ? 'feedback.request_busy' : 'feedback.operation_rate_limited'), "warning");
+                    } else showToast(t('post.tip_failed'), "error");
+                }
             }
         };
     });
@@ -720,7 +728,9 @@ async function loadComments(container, postId, currentUser) {
             }
             const rejected = isDefiniteCommentRejection(err);
             submission.phase = rejected ? "idle" : "unconfirmed";
-            showToast(t(rejected ? 'post.comment_failed' : 'social.comment_unconfirmed'), rejected ? "error" : "warning");
+            showToast(t(rejected && err?.status === 429
+                ? (err?.code === 'request_body_busy' && err?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                : (rejected ? 'post.comment_failed' : 'social.comment_unconfirmed')), rejected ? "error" : "warning");
         } finally {
             if (!submissionCurrent()) return;
             sendBtn.disabled = submission.phase !== "idle";
@@ -786,7 +796,7 @@ function showDeleteConfirmDialog(post, container) {
 
             const res = await api.deletePost(post.id);
             if (!isCurrent(container)) return;
-            if (res?.status !== "success") throw new Error();
+            if (res?.status !== "success" || res.success === false) throw new Error();
             showToast(t('post.delete_success'), "success");
             globalModal.closeModal(modal);
 
@@ -794,7 +804,9 @@ function showDeleteConfirmDialog(post, container) {
             window.dispatchEvent(new CustomEvent("comfy-route-back"));
         } catch (err) {
             if (!isCurrent(container)) return;
-            showToast(t('post.delete_failed'), "error");
+            showToast(t(err?.status === 429
+                ? (err?.code === 'request_body_busy' && err?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                : 'post.delete_failed'), "error");
             submitted = false;
             const confirmBtn = content.querySelector("#delete-confirm");
             confirmBtn.disabled = false;

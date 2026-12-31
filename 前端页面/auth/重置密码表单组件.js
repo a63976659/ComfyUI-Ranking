@@ -81,7 +81,7 @@ export function renderResetForm(container, switchView, onSuccessCallback, prefil
         try {
             const response = await api.sendVerifyCode(verifyInput, contactType, "reset", accountInput);
             if (!formScope.current()) return;
-            if (response?.status !== 'success') throw new Error('Invalid verification response');
+            if (response?.status !== 'success' || response.success === false) throw new Error('Invalid verification response');
             
             showToast(t('auth.code_sent'), "success");
             
@@ -89,7 +89,11 @@ export function renderResetForm(container, switchView, onSuccessCallback, prefil
             
         } catch (err) {
             if (!formScope.current()) return;
-            showToast(t('feedback.error'), "error");
+            const requestBodyBusy = err?.status === 429
+                && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
+            if (requestBodyBusy) showToast(t('feedback.request_busy'), "error");
+            else if (err?.status === 429) showToast(t('feedback.operation_rate_limited'), "error");
+            else showToast(t('feedback.error'), "error");
             btnSendCode.disabled = false;
             btnSendCode.innerText = t('auth.get_code');
         }

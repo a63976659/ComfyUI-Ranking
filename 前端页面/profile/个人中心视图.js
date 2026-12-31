@@ -87,7 +87,7 @@ async function syncBannerCache(account, bannerUrl, scope, apply) {
 
 async function _fetchProfileAndWallet(account, { own = false, options = {} } = {}) {
     const profileRequest = api.getUserProfile(account, options).then(response => {
-        if (response?.status !== 'success') throw new Error('Invalid profile response');
+        if (response?.status !== 'success' || response.success === false) throw new Error('Invalid profile response');
         return normalizeProfileData(response.data, account, own);
     });
     if (!own) return profileRequest;
@@ -280,7 +280,7 @@ export function showUserProfile(initialUserData, currentUser = null, isMe = true
                             const newStatus = !isFollowing;
                             const response = await api.toggleFollow(currentUser.account, userData.account, newStatus);
                             if (!current()) return;
-                            if (response?.status !== 'success') throw new Error('Invalid follow response');
+                            if (response?.status !== 'success' || response.success === false) throw new Error('Invalid follow response');
                             isFollowing = newStatus;
 
                             if (!userData.followers) userData.followers = [];
@@ -288,7 +288,13 @@ export function showUserProfile(initialUserData, currentUser = null, isMe = true
                             else { userData.followers = userData.followers.filter(a => a !== currentUser.account); }
                             const restoreFollow = followFocusOwned && [document.body, btnFollow].includes(document.activeElement);
                             render(restoreFollow ? 'btn-follow-user' : null, restoreFollow);
-                        } catch (_) { if (!current()) return; showToast(t('feedback.operation_failed'), "error"); btnFollow.innerHTML = isFollowing ? `✔️ ${t('social.followed')}` : `➕ ${t('social.follow')}`; }
+                        } catch (error) {
+                            if (!current()) return;
+                            showToast(t(error?.status === 429
+                                ? (error?.code === 'request_body_busy' && error?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                                : 'feedback.operation_failed'), "error");
+                            btnFollow.innerHTML = isFollowing ? `✔️ ${t('social.followed')}` : `➕ ${t('social.follow')}`;
+                        }
                         finally {
                             if (current()) {
                                 btnFollow.disabled = false;

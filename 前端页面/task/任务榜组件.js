@@ -48,17 +48,6 @@ const STATUS_FILTERS = [
     { value: "disputed", labelKey: "task.filter_disputed" }
 ];
 
-// 排序选项
-const SORT_OPTIONS = [
-    { value: "latest", labelKey: "task.sort_latest" },
-    { value: "price", labelKey: "task.sort_price" },
-    { value: "deadline", labelKey: "task.sort_deadline" },
-    { value: "views", label: "🔥 浏览总量" },
-    { value: "daily_views", label: "🔥 今日热门" },
-    { value: "likes", label: "❤️ 最多点赞" },
-    { value: "favorites", label: "🔖 最多收藏" }
-];
-
 // 数据对比字段配置（带默认值0的数值字段）
 const COMPARE_FIELDS = ['likes', 'favorites', 'views', 'daily_views'];
 
@@ -89,7 +78,9 @@ function _renderNoTasksView() {
 /**
  * 📝 创建任务榜视图
  */
-export function createTasksView(currentUser, keyword = "", { sort: initialSort = "latest", status: initialStatus = "", force: initialForce = false } = {}) {
+export function createTasksView(currentUser, keyword = "", { sort: initialSort = "latest", status: initialStatus = "", force: initialForce = false, isReadCurrent = () => true, captureReadCurrent = () => isReadCurrent } = {}) {
+    const initialReadCurrent = captureReadCurrent();
+    const canStartInitialRead = () => isReadCurrent() || initialReadCurrent();
     if (activeViewCleanup) activeViewCleanup();
     currentUserCache = currentUser;
     const searchKeyword = keyword.toLowerCase();
@@ -142,6 +133,10 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
             searchPagePending = false;
             return;
         }
+        if (!isReadCurrent()) {
+            searchPagePending = true;
+            return;
+        }
         if (isLoadingFromNetwork || !paginator) {
             searchPagePending = true;
             return;
@@ -152,7 +147,7 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
     
     // 🎯 监听外部筛选变化事件
     const handleFilterChange = (e) => {
-        if (disposed) return;
+        if (disposed || !isReadCurrent()) return;
         const { status, sort } = e.detail;
         
         // 状态变化时，需要重新加载数据（因为后端按状态过滤）
@@ -238,8 +233,9 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
     };
     
     // 加载任务列表（支持缓存优先）
-    const loadTasks = async (page = 1, append = false, forceRequest = false) => {
-        if (disposed) return;
+    const loadTasks = async (page = 1, append = false, forceRequest = false, { initial = false } = {}) => {
+        if (disposed || !(initial ? canStartInitialRead() : isReadCurrent())) return;
+        const readCurrent = captureReadCurrent();
         const forceRefresh = !append && page === 1 && (forceRefreshPending || forceRequest === true);
         if (forceRefresh) forceRefreshPending = false;
         if (!append && page === 1) firstPageReady = false;
@@ -257,7 +253,9 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
                 allTasksData = proxyImages(cachedData);
                 renderTasksFromCache(allTasksData);
                 // 后台静默更新
-                silentRefresh(forceRefresh).finally(continueSearchPagination);
+                silentRefresh({ notifyFailure: forceRefresh, useBackgroundBudget: !forceRefresh }).finally(() => {
+                    if (!disposed) continueSearchPagination();
+                });
                 return;
             }
         }
@@ -272,7 +270,18 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
             isLoadingFromNetwork = true;
             
             const readResponse = captureListRead(cacheKey);
-            const res = await api.getTasks(page, PAGE_SIZE, requestedStatus || null, requestedSort, ...(forceRefresh ? [{ noCache: true }] : []));
+            let requestOptions = null;
+            if (forceRefresh) requestOptions = { noCache: true };
+            else if (!append && page === 1) requestOptions = { cacheEmpty: false };
+            const res = await api.getTasks(page, PAGE_SIZE, requestedStatus || null, requestedSort, {
+                ...requestOptions,
+                isResponseCurrent: () => !disposed && readCurrent()
+            });
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration === networkRequestGeneration) {
                     isLoadingFromNetwork = false;
@@ -337,6 +346,11 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
             
         } catch (err) {
             if (disposed) return;
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration !== networkRequestGeneration) return;
                 isLoadingFromNetwork = false;
@@ -353,7 +367,7 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
                     // 🚀 缓存数据也需要过一遍图片代理
                     allTasksData = proxyImages(cachedData);
                     renderTasksFromCache(allTasksData);
-                    showToast(t('task.network_cache'), "warning");
+                    showToast(getListRefreshFailureMessage(err, t, 'feedback.load_failed_cached'), "warning");
                     continueSearchPagination();
                 } else {
                     renderListLoadError(tasksList, t('task.load_failed'), () => {
@@ -401,7 +415,7 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
         applyViewportAnimations(tasksList, cards, 'dataflow', true);
         
         // 显示加载更多
-        if (firstPageReady && filteredTasks.length > PAGE_SIZE) {
+        if (firstPageReady && (tasks.length >= PAGE_SIZE || filteredTasks.length > PAGE_SIZE)) {
             loadMoreWrapper.style.display = "block";
         } else {
             loadMoreWrapper.style.display = "none";
@@ -410,8 +424,9 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
     };
     
     // 后台静默更新
-    const silentRefresh = async (notifyFailure = false) => {
-        if (disposed || isLoadingFromNetwork) return;
+    const silentRefresh = async ({ notifyFailure = false, useBackgroundBudget = true } = {}) => {
+        if (disposed || isLoadingFromNetwork || !isReadCurrent()) return;
+        const readCurrent = captureReadCurrent();
         const viewGeneration = listViewGeneration;
         const requestedStatus = currentStatus;
         const requestedSort = currentSort;
@@ -422,9 +437,18 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
             const readResponse = captureListRead(cacheKey);
             const res = await api.getTasks(1, PAGE_SIZE, requestedStatus || null, requestedSort, {
                 noCache: true,
-                timeout: API.BACKGROUND_TIMEOUT,
-                retries: API.BACKGROUND_RETRIES
+                isResponseCurrent: () => !disposed && readCurrent(),
+                ...(useBackgroundBudget ? {
+                    timeout: API.BACKGROUND_TIMEOUT,
+                    retries: API.BACKGROUND_RETRIES
+                } : {})
             });
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                if (!disposed && isReadCurrent() && (!firstPageReady || viewGeneration !== listViewGeneration)) silentRefresh();
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration === networkRequestGeneration) {
                     isLoadingFromNetwork = false;
@@ -438,6 +462,12 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
             
             if (isEmptyListRefreshWithExistingData(tasks, allTasksData)) {
                 console.warn(`🛡️ 任务榜 ${requestedSort} 后台返回空列表，保留当前数据与缓存`);
+                if (!firstPageReady && searchKeyword && !allTasksData.some(task => _filterTasksByKeyword([task], searchKeyword).length)) {
+                    renderListSearchMessage(tasksList, t('pagination.search_empty'));
+                    loadMoreWrapper.style.display = "none";
+                    searchPagePending = false;
+                    return;
+                }
             } else {
                 // 更新缓存
                 responseData.write(getCacheTTL());
@@ -453,6 +483,12 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
                 }
             }
         } catch (err) {
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                if (!disposed && isReadCurrent() && (!firstPageReady || viewGeneration !== listViewGeneration)) silentRefresh();
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration === networkRequestGeneration) {
                     isLoadingFromNetwork = false;
@@ -501,14 +537,18 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
     
     // 加载更多（原有按钮，将被自动分页替代）
     loadMoreBtn.onclick = () => {
-        if (disposed) return;
+        if (disposed || !isReadCurrent()) return;
         paginator?.load();
     };
     
     // 初始加载
-    loadTasks(1);
+    loadTasks(1, false, false, { initial: true });
+    const resumePendingSearch = () => {
+        if (searchPagePending) continueSearchPagination();
+    };
+    window.addEventListener("comfy-route-back", resumePendingSearch);
     
-    // 🚀 初始化自动分页（延迟以确保 DOM 已挂载）
+    // 隐藏预加载也需保留分页器；实际加载由 canLoad 复核导航代次。
     requestAnimationFrame(() => {
         if (disposed) return;
         setTimeout(() => {
@@ -517,14 +557,22 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
             paginator = createPaginationLoader({
                 container: scrollContainer,
                 focusContainer: tasksList,
-                canLoad: () => !disposed && firstPageReady && allTasksData.length > 0 && !isLoadingFromNetwork,
+                canLoad: () => !disposed && isReadCurrent() && firstPageReady && allTasksData.length > 0 && !isLoadingFromNetwork,
                 autoFill: () => Boolean(searchKeyword) && !allTasksData.some(task => _filterTasksByKeyword([task], searchKeyword).length),
                 loadMore: async (page, pageSize, { isCurrent = () => true, reportFailure } = {}) => {
-                    if (disposed || !isCurrent()) return [];
+                    if (disposed || !isCurrent() || !isReadCurrent()) return [];
+                    const readCurrent = captureReadCurrent();
                     try {
                         const readResponse = captureListRead(`${CACHE_KEY_PREFIX}_${currentStatus}_${currentSort}`);
-                        const res = await api.getTasks(page, pageSize, currentStatus || null, currentSort);
+                        const res = await api.getTasks(page, pageSize, currentStatus || null, currentSort, {
+                            isResponseCurrent: () => !disposed && isCurrent() && readCurrent()
+                        });
                         if (disposed || !isCurrent()) return [];
+                        if (!readCurrent()) {
+                            paginator?.invalidate();
+                            continueSearchPagination();
+                            return [];
+                        }
                         const responseData = readResponse(res);
                         const tasks = responseData.data;
                         if (tasks.length === 0) {
@@ -557,9 +605,21 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
                             lazyLoadImages(tasksList);
                         }
                         
-                        return tasks;
+                        const confirmedEnd = tasks.length < pageSize && Number.isSafeInteger(res.total)
+                            && res.total >= (page - 1) * pageSize + tasks.length
+                            && page * pageSize >= res.total;
+                        if (confirmedEnd && searchKeyword && !allTasksData.some(task => _filterTasksByKeyword([task], searchKeyword).length)) {
+                            renderListSearchMessage(tasksList, t('pagination.search_empty'));
+                        }
+                        if (confirmedEnd) loadMoreWrapper.style.display = "none";
+                        return confirmedEnd ? [] : tasks;
                     } catch (err) {
                         if (disposed || !isCurrent()) return [];
+                        if (!readCurrent()) {
+                            paginator?.invalidate();
+                            continueSearchPagination();
+                            return [];
+                        }
                         console.error("自动分页加载任务失败");
                         tasksList.querySelector('.list-search-message')?.remove();
                         reportFailure?.(err);
@@ -571,7 +631,6 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
                 t
             });
             paginator.start();
-            loadMoreWrapper.style.display = "none";
             if (searchPagePending) continueSearchPagination();
         }, 0);
     });
@@ -589,6 +648,7 @@ export function createTasksView(currentUser, keyword = "", { sort: initialSort =
         paginator = null;
         try { stoppedPaginator?.stop(); } catch { console.warn("榜单分页器清理失败"); }
         window.removeEventListener("comfy-task-filter-change", handleFilterChange);
+        window.removeEventListener("comfy-route-back", resumePendingSearch);
         if (currentFilterHandler === handleFilterChange) currentFilterHandler = null;
     };
     

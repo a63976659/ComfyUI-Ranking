@@ -3,7 +3,7 @@ export function isPromptCategoryList(value) {
     return Array.isArray(value) && value.every(name => typeof name === 'string' && name.trim().length > 0);
 }
 
-export function createPromptCategorySync({ isCurrent, getType, fetchCategories, save, render, onError }) {
+export function createPromptCategorySync({ isCurrent, captureCurrent = () => isCurrent, getType, fetchCategories, save, render, onError }) {
     let running = false;
     return async function sync() {
         if (running || !isCurrent()) return;
@@ -11,9 +11,10 @@ export function createPromptCategorySync({ isCurrent, getType, fetchCategories, 
         try {
             while (isCurrent()) {
                 const type = getType();
+                const readCurrent = captureCurrent();
                 try {
                     const response = await fetchCategories(type);
-                    if (!isCurrent()) return;
+                    if (!isCurrent() || !readCurrent()) return;
                     const list = Array.isArray(response) ? response : response?.data;
                     if (response?.success === false || (response?.status && response.status !== 'success') || !isPromptCategoryList(list)) {
                         throw new TypeError('Invalid prompt categories');
@@ -21,7 +22,7 @@ export function createPromptCategorySync({ isCurrent, getType, fetchCategories, 
                     save(type, list);
                     if (type === getType()) render(list);
                 } catch {
-                    if (!isCurrent()) return;
+                    if (!isCurrent() || !readCurrent()) return;
                     onError();
                 }
                 if (type === getType()) return;

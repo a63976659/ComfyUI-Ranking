@@ -307,7 +307,7 @@ export function createSettingsForm(initialUserData, onCancelCallback, onSaveSucc
             statusDiv.setAttribute('aria-busy', String(busy));
         };
         const confirmState = response => {
-            if (response?.status !== 'success' || typeof response?.data?.enabled !== 'boolean') {
+            if (response?.status !== 'success' || response.success === false || typeof response?.data?.enabled !== 'boolean') {
                 throw new Error('invalid moderation response');
             }
             return response.data.enabled;
@@ -353,7 +353,7 @@ export function createSettingsForm(initialUserData, onCancelCallback, onSaveSucc
             try {
                 const result = await api.setSystemConfig('image_moderation', { enabled: requested });
                 if (!current()) return;
-                if (result?.status !== 'success') throw new Error('unconfirmed moderation save');
+                if (result?.status !== 'success' || result.success === false) throw new Error('unconfirmed moderation save');
                 const response = await api.getSystemConfig('image_moderation');
                 if (!current()) return;
                 const enabled = confirmState(response);
@@ -424,7 +424,10 @@ export function createSettingsForm(initialUserData, onCancelCallback, onSaveSucc
                     showToast(`✅ ${t('settings_form.avatar_upload_success')}`, "success");
                 }
             } catch (err) {
-                if (current()) showToast(t('settings_form.avatar_process_failed'), "error");
+                if (current()) {
+                    if (err?.status === 429) showToast(t('publish.upload_rate_limited'), "error");
+                    else showToast(t('settings_form.avatar_process_failed'), "error");
+                }
             } finally {
                 if (current()) { btnTrigger.innerText = originalText; btnTrigger.disabled = false; }
             }
@@ -553,7 +556,8 @@ export function createSettingsForm(initialUserData, onCancelCallback, onSaveSucc
                 } catch (uploadErr) {
                     if (!current()) return;
                     unlock();
-                    showToast(t('settings_form.banner_upload_failed'), "error");
+                    if (uploadErr?.status === 429) showToast(t('publish.upload_rate_limited'), "error");
+                    else showToast(t('settings_form.banner_upload_failed'), "error");
                     btn.innerHTML = escapeHtml(t('settings_form.save_all'));
                     btn.disabled = false;
                     return;
@@ -565,7 +569,7 @@ export function createSettingsForm(initialUserData, onCancelCallback, onSaveSucc
 
             const res = await api.updateUserSettings(userData.account, { ...updateData, privacy: privacySettings });
             if (!current()) return;
-            if (res?.status !== 'success' || !res.data || typeof res.data !== 'object' || Array.isArray(res.data) || res.data.account !== userData.account) throw new Error('Invalid settings response');
+            if (res?.status !== 'success' || res.success === false || !res.data || typeof res.data !== 'object' || Array.isArray(res.data) || res.data.account !== userData.account) throw new Error('Invalid settings response');
 
             if (!res.data.privacy || Object.keys(privacySettings).some(key => res.data.privacy[key] !== privacySettings[key])) {
                 throw new Error('Invalid settings privacy confirmation');
@@ -613,7 +617,9 @@ export function createSettingsForm(initialUserData, onCancelCallback, onSaveSucc
         } catch (err) {
             if (!current()) return;
             unlock();
-            showToast(t('settings_form.settings_save_failed'), "error");
+            showToast(t(err?.status === 429
+                ? (err?.code === 'request_body_busy' && err?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                : 'settings_form.settings_save_failed'), "error");
             btn.innerHTML = escapeHtml(t('settings_form.save_all'));
             btn.disabled = false;
         }

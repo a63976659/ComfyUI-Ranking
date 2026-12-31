@@ -78,7 +78,7 @@ export function renderRecoverForm(container, switchView) {
         try {
             const response = await api.sendVerifyCode(emailInput, "email", "recover");
             if (!formScope.current()) return;
-            if (response?.status !== 'success') throw new Error('Invalid verification response');
+            if (response?.status !== 'success' || response.success === false) throw new Error('Invalid verification response');
 
             showToast(t('auth.code_sent'), "success");
 
@@ -86,7 +86,11 @@ export function renderRecoverForm(container, switchView) {
 
         } catch (err) {
             if (!formScope.current()) return;
-            showToast(t('feedback.error'), "error");
+            const requestBodyBusy = err?.status === 429
+                && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
+            if (requestBodyBusy) showToast(t('feedback.request_busy'), "error");
+            else if (err?.status === 429) showToast(t('feedback.operation_rate_limited'), "error");
+            else showToast(t('feedback.error'), "error");
             btnSendCode.disabled = false;
             btnSendCode.innerText = t('auth.get_code');
         }
@@ -110,7 +114,7 @@ export function renderRecoverForm(container, switchView) {
             const res = await api.recoverAccount(email, code);
             if (!formScope.current()) return;
 
-            if (res?.status !== 'success' || typeof res.account !== 'string' || !res.account.trim()
+            if (res?.status !== 'success' || res.success === false || typeof res.account !== 'string' || !res.account.trim()
                 || (res.name != null && typeof res.name !== 'string')) throw new Error('Invalid recovery response');
             showToast(t('auth.recover_success'), "success");
 
@@ -145,7 +149,11 @@ export function renderRecoverForm(container, switchView) {
 
         } catch (err) {
             if (!formScope.current()) return;
-            showToast(t('feedback.error'), "error");
+            const requestBodyBusy = err?.status === 429
+                && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
+            if (requestBodyBusy) showToast(t('feedback.request_busy'), "error");
+            else if (err?.status === 429) showToast(t('feedback.operation_rate_limited'), "error");
+            else showToast(t('feedback.error'), "error");
             btnSubmit.disabled = false;
             btnSubmit.innerText = t('auth.recover_account');
         }

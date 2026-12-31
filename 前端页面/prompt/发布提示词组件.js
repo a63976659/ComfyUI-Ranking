@@ -24,14 +24,14 @@ import { areKeyboardShortcutsEnabled, API, CACHE, PUBLISH_MEDIA_LIMITS, IMAGE_PR
 import { escapeHtml } from "../components/互动工具函数.js";  // 🧹 P2归一：局部副本已移除
 
 function requirePromptUpload(result) {
-    if (result?.status !== 'success' || typeof result.url !== 'string' || !result.url.trim()) {
+    if (result?.status !== 'success' || result.success === false || typeof result.url !== 'string' || !result.url.trim()) {
         throw new Error('Unconfirmed prompt upload');
     }
     return result.url;
 }
 
 function confirmPromptSave(result, isEditMode) {
-    if (result?.status !== 'success' || (!isEditMode &&
+    if (result?.status !== 'success' || result.success === false || (!isEditMode &&
         (typeof result.data?.id !== 'string' || !result.data.id.trim()))) {
         throw new Error('Unconfirmed prompt save');
     }
@@ -1738,9 +1738,13 @@ export function createPublishPromptView(currentUser, editPromptData = null) {
             if (!scope.isCurrent()) return;
             if (committed) return;
             console.error("提示词发布失败");
-            outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
-            showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : 'prompt.publish_failed'),
-                outcomeUnknown ? 'warning' : 'error');
+            if (!saveAttempted && err?.status === 429) {
+                showToast(t('publish.upload_rate_limited'), 'error');
+            } else {
+                outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
+                showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : 'prompt.publish_failed'),
+                    outcomeUnknown ? 'warning' : 'error');
+            }
         } finally {
             if (!scope.isCurrent()) return;
             scope.finish(committed, outcomeUnknown);

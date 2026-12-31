@@ -20,14 +20,14 @@ import { createPublishSubmissionScope } from "../market/发布提交生命周期
 import { areKeyboardShortcutsEnabled, API, CACHE, PUBLISH_MEDIA_LIMITS, IMAGE_PROCESS, escapeHtml } from "../core/全局配置.js";
 
 function requirePostUpload(result) {
-    if (result?.status !== 'success' || typeof result.url !== 'string' || !result.url.trim()) {
+    if (result?.status !== 'success' || result.success === false || typeof result.url !== 'string' || !result.url.trim()) {
         throw new Error('Unconfirmed post upload');
     }
     return result.url;
 }
 
 function confirmPostSave(result, isEditMode) {
-    if (result?.status !== 'success' || (!isEditMode &&
+    if (result?.status !== 'success' || result.success === false || (!isEditMode &&
         (typeof result.data?.id !== 'string' || !result.data.id.trim()))) {
         throw new Error('Unconfirmed post save');
     }
@@ -1363,9 +1363,13 @@ export function createPublishPostView(currentUser, editPostData = null) {
                 
             } catch (err) {
                 if (!scope.isCurrent() || committed) return;
-                outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
-                showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : (isEditMode ? 'post.edit_failed' : 'post.publish_failed')),
-                    outcomeUnknown ? 'warning' : 'error');
+                if (!saveAttempted && err?.status === 429) {
+                    showToast(t('publish.upload_rate_limited'), 'error');
+                } else {
+                    outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
+                    showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : (isEditMode ? 'post.edit_failed' : 'post.publish_failed')),
+                        outcomeUnknown ? 'warning' : 'error');
+                }
             } finally {
                 if (!scope.isCurrent()) return;
                 scope.finish(committed, outcomeUnknown);
@@ -1466,9 +1470,13 @@ export function createPublishPostView(currentUser, editPostData = null) {
             
         } catch (err) {
             if (!scope.isCurrent() || committed) return;
-            outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
-            showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : (isEditMode ? 'post.edit_failed' : 'post.publish_failed')),
-                outcomeUnknown ? 'warning' : 'error');
+            if (!saveAttempted && err?.status === 429) {
+                showToast(t('publish.upload_rate_limited'), 'error');
+            } else {
+                outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
+                showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : (isEditMode ? 'post.edit_failed' : 'post.publish_failed')),
+                    outcomeUnknown ? 'warning' : 'error');
+            }
         } finally {
             if (!scope.isCurrent()) return;
             scope.finish(committed, outcomeUnknown);

@@ -33,15 +33,6 @@ const PAGE_SIZE = 20;
 // 缓存当前用户
 let currentUserCache = null;
 
-// 排序选项
-const SORT_OPTIONS = [
-    { value: "latest", label: "最新" },
-    { value: "likes", label: "最多点赞" },
-    { value: "favorites", label: "最多收藏" },
-    { value: "views", label: "🔥 浏览总量" },
-    { value: "daily_views", label: "🔥 今日热门" }
-];
-
 // 🔧 修复内存泄漏：保存当前筛选事件监听器引用，以便在重新创建时移除
 let currentFilterHandler = null;
 
@@ -87,7 +78,9 @@ function _generateAvatarHtml(avatar, name) {
 /**
  * 💬 创建讨论区视图
  */
-export function createPostsView(currentUser, keyword = "", { sort: initialSort = "latest", force: initialForce = false } = {}) {
+export function createPostsView(currentUser, keyword = "", { sort: initialSort = "latest", force: initialForce = false, isReadCurrent = () => true, captureReadCurrent = () => isReadCurrent } = {}) {
+    const initialReadCurrent = captureReadCurrent();
+    const canStartInitialRead = () => isReadCurrent() || initialReadCurrent();
     if (activeViewCleanup) activeViewCleanup();
     
     currentUserCache = currentUser;
@@ -130,17 +123,44 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
         storageKeys: [CACHE.LEGACY_KEYS.TOKEN, CACHE.LEGACY_KEYS.USER]
     });
     let currentPaginator = null;
+    let searchPagePending = false;
     const postsGrid = container.querySelector("#posts-grid");
     const loadMoreWrapper = container.querySelector("#load-more-wrapper");
     const loadMoreBtn = container.querySelector("#btn-load-more");
+
+    const continueSearchPagination = () => {
+        if (disposed) return;
+        if (!searchKeyword || allPostsData.some(post => _matchesSearch(post, searchKeyword))) {
+            searchPagePending = false;
+            return;
+        }
+        if (!isReadCurrent()) {
+            searchPagePending = true;
+            return;
+        }
+        if (isLoadingFromNetwork || !currentPaginator) {
+            searchPagePending = true;
+            return;
+        }
+        searchPagePending = false;
+        currentPaginator.load();
+    };
     
     // 🚀 自动分页加载回调
     const loadMorePosts = async (page, pageSize, { isCurrent = () => true, reportFailure } = {}) => {
-        if (disposed || !isCurrent()) return [];
+        if (disposed || !isCurrent() || !isReadCurrent()) return [];
+        const readCurrent = captureReadCurrent();
         try {
             const readResponse = captureListRead(`${CACHE_KEY_PREFIX}_${currentSort}`);
-            const res = await api.getPosts(page, pageSize, currentSort);
+            const res = await api.getPosts(page, pageSize, currentSort, {
+                isResponseCurrent: () => !disposed && isCurrent() && readCurrent()
+            });
             if (disposed || !isCurrent()) return [];
+            if (!readCurrent()) {
+                currentPaginator?.invalidate();
+                continueSearchPagination();
+                return [];
+            }
             const responseData = readResponse(res);
             const posts = responseData.data;
             
@@ -175,9 +195,21 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
             // 图片懒加载
             lazyLoadImages(postsGrid);
             
-            return posts;
+            const confirmedEnd = posts.length < pageSize && Number.isSafeInteger(res.total)
+                && res.total >= (page - 1) * pageSize + posts.length
+                && page * pageSize >= res.total;
+            if (confirmedEnd && searchKeyword && !allPostsData.some(post => _matchesSearch(post, searchKeyword))) {
+                renderListSearchMessage(postsGrid, t('pagination.search_empty'));
+            }
+            if (confirmedEnd) loadMoreWrapper.style.display = "none";
+            return confirmedEnd ? [] : posts;
         } catch (err) {
             if (disposed || !isCurrent()) return [];
+            if (!readCurrent()) {
+                currentPaginator?.invalidate();
+                continueSearchPagination();
+                return [];
+            }
             console.error("分页加载帖子失败");
             postsGrid.querySelector('.list-search-message')?.remove();
             reportFailure?.(err);
@@ -185,7 +217,7 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
         }
     };
     
-    // 🚀 启动自动分页
+    // 隐藏预加载也需保留分页器；实际加载由 canLoad 复核导航代次。
     const startAutoPagination = () => {
         if (disposed) return;
         if (currentPaginator) {
@@ -197,7 +229,7 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
         currentPaginator = createPaginationLoader({
             container: scrollContainer,
             focusContainer: postsGrid,
-            canLoad: () => !disposed && firstPageReady && allPostsData.length > 0 && !isLoadingFromNetwork,
+            canLoad: () => !disposed && isReadCurrent() && firstPageReady && allPostsData.length > 0 && !isLoadingFromNetwork,
             loadMore: loadMorePosts,
             pageSize: PAGE_SIZE,
             threshold: 200,
@@ -206,9 +238,6 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
         });
         
         currentPaginator.start();
-        
-        // 隐藏原有加载更多按钮
-        loadMoreWrapper.style.display = "none";
     };
     
     // 获取缓存Key（包含排序参数）
@@ -252,7 +281,7 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
     
     // 🎯 监听外部筛选变化事件（与任务榜保持一致）
     const handleFilterChange = (e) => {
-        if (disposed) return;
+        if (disposed || !isReadCurrent()) return;
         const { sort } = e.detail;
         if (sort) {
             listViewGeneration++;
@@ -290,11 +319,11 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
     
     // 监听外部评分刷新事件（帖子详情页评分后通知列表刷新）
     const refreshHandler = () => {
-        if (disposed) return;
+        if (disposed || !isReadCurrent()) return;
         listViewGeneration++;
-        if (allPostsData.length > 0) {
-            const sorted = sortPostsLocally(allPostsData, currentSort);
-            renderPostsFromCache(sorted, true);
+        if (currentPaginator?.isLoading) {
+            currentPaginator.stop();
+            currentPaginator.start();
         }
         silentRefresh();
     };
@@ -324,8 +353,9 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
         postsGrid.appendChild(status);
     };
     
-    const loadPosts = async (page = 1, append = false, forceRequest = false) => {
-        if (disposed) return;
+    const loadPosts = async (page = 1, append = false, forceRequest = false, { initial = false } = {}) => {
+        if (disposed || !(initial ? canStartInitialRead() : isReadCurrent())) return;
+        const readCurrent = captureReadCurrent();
         const forceRefresh = !append && page === 1 && (forceRefreshPending || forceRequest === true);
         if (forceRefresh) forceRefreshPending = false;
         if (!append && page === 1) firstPageReady = false;
@@ -342,11 +372,9 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
                 allPostsData = proxyImages(cachedData);
                 renderPostsFromCache(allPostsData, true);
                 // 后台静默更新
-                silentRefresh(forceRefresh).finally(() => {
+                silentRefresh({ notifyFailure: forceRefresh, useBackgroundBudget: !forceRefresh }).finally(() => {
                     if (disposed || viewGeneration !== listViewGeneration) return;
-                    if (searchKeyword && !allPostsData.some(post => _matchesSearch(post, searchKeyword))) {
-                        currentPaginator?.load();
-                    }
+                    continueSearchPagination();
                 });
                 return;
             }
@@ -361,7 +389,18 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
             requestGeneration = ++networkRequestGeneration;
             isLoadingFromNetwork = true;
             const readResponse = captureListRead(cacheKey);
-            const res = await api.getPosts(page, PAGE_SIZE, requestedSort, ...(forceRefresh ? [{ noCache: true }] : []));
+            let requestOptions = null;
+            if (forceRefresh) requestOptions = { noCache: true };
+            else if (!append && page === 1) requestOptions = { cacheEmpty: false };
+            const res = await api.getPosts(page, PAGE_SIZE, requestedSort, {
+                ...requestOptions,
+                isResponseCurrent: () => !disposed && readCurrent()
+            });
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration === networkRequestGeneration) {
                     isLoadingFromNetwork = false;
@@ -396,7 +435,7 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
                     renderListSearchMessage(postsGrid, total > PAGE_SIZE ? t('pagination.searching') : t('pagination.search_empty'));
                     if (total > PAGE_SIZE) {
                         startAutoPagination();
-                        currentPaginator?.load();
+                        continueSearchPagination();
                     } else {
                         loadMoreWrapper.style.display = "none";
                     }
@@ -436,6 +475,11 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
             
         } catch (err) {
             if (disposed) return;
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration !== networkRequestGeneration) return;
                 isLoadingFromNetwork = false;
@@ -452,7 +496,7 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
                     // 🚀 缓存数据也需要过一遍图片代理
                     allPostsData = proxyImages(cachedData);
                     renderPostsFromCache(allPostsData);
-                    showToast(t('post.network_cache'), "warning");
+                    showToast(getListRefreshFailureMessage(err, t, 'feedback.load_failed_cached'), "warning");
                 } else {
                     renderListLoadError(postsGrid, t('post.load_failed'), () => {
                         if (disposed || isLoadingFromNetwork || requestedSort !== currentSort) return;
@@ -476,7 +520,8 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
                 renderListSearchMessage(postsGrid, t(posts.length ? 'pagination.searching' : 'pagination.search_empty'));
                 if (posts.length) startAutoPagination();
                 loadMoreWrapper.style.display = "none";
-                if (posts.length && !deferSearchScan) currentPaginator?.load();
+                if (posts.length && !deferSearchScan) continueSearchPagination();
+                else if (posts.length && !isReadCurrent()) searchPagePending = true;
             } else {
                 postsGrid.innerHTML = _renderEmptyState(t);
                 loadMoreWrapper.style.display = "none";
@@ -504,7 +549,7 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
         startAutoPagination();
         
         // 显示加载更多
-        if (firstPageReady && filteredPosts.length > PAGE_SIZE) {
+        if (firstPageReady && (posts.length >= PAGE_SIZE || filteredPosts.length > PAGE_SIZE)) {
             loadMoreWrapper.style.display = "block";
         } else {
             loadMoreWrapper.style.display = "none";
@@ -513,8 +558,9 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
     };
     
     // 后台静默更新
-    const silentRefresh = async (notifyFailure = false) => {
-        if (disposed || isLoadingFromNetwork) return;
+    const silentRefresh = async ({ notifyFailure = false, useBackgroundBudget = true } = {}) => {
+        if (disposed || isLoadingFromNetwork || !isReadCurrent()) return;
+        const readCurrent = captureReadCurrent();
         const viewGeneration = listViewGeneration;
         const requestedSort = currentSort;
         const cacheKey = `${CACHE_KEY_PREFIX}_${requestedSort}`;
@@ -524,9 +570,18 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
             const readResponse = captureListRead(cacheKey);
             const res = await api.getPosts(1, PAGE_SIZE, requestedSort, {
                 noCache: true,
-                timeout: API.BACKGROUND_TIMEOUT,
-                retries: API.BACKGROUND_RETRIES
+                isResponseCurrent: () => !disposed && readCurrent(),
+                ...(useBackgroundBudget ? {
+                    timeout: API.BACKGROUND_TIMEOUT,
+                    retries: API.BACKGROUND_RETRIES
+                } : {})
             });
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                if (!disposed && isReadCurrent() && (!firstPageReady || viewGeneration !== listViewGeneration)) silentRefresh();
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration === networkRequestGeneration) {
                     isLoadingFromNetwork = false;
@@ -540,21 +595,33 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
             
             if (isEmptyListRefreshWithExistingData(posts, allPostsData)) {
                 console.warn(`🛡️ 讨论区 ${requestedSort} 后台返回空列表，保留当前数据与缓存`);
+                if (!firstPageReady && searchKeyword && !allPostsData.some(post => _matchesSearch(post, searchKeyword))) {
+                    renderListSearchMessage(postsGrid, t('pagination.search_empty'));
+                    loadMoreWrapper.style.display = "none";
+                    searchPagePending = false;
+                    return;
+                }
             } else {
                 // 更新缓存
                 responseData.write(getCacheTTL());
 
                 // 对比新旧数据，有变化时重新渲染
-                if (!firstPageReady || _postsDataChanged(allPostsData, posts)) {
+                if (!firstPageReady || _postsDataChanged(allPostsData.slice(0, PAGE_SIZE), posts)) {
                     firstPageReady = true;
                     console.log(`✅ 讨论区 ${currentSort} 检测到新数据，执行静默更新`);
                     allPostsData = proxyImages(posts);
                     renderPostsFromCache(allPostsData);
                 } else {
-                    allPostsData = proxyImages(posts);
+                    allPostsData = [...proxyImages(posts), ...allPostsData.slice(PAGE_SIZE)];
                 }
             }
         } catch (err) {
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                if (!disposed && isReadCurrent() && (!firstPageReady || viewGeneration !== listViewGeneration)) silentRefresh();
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration === networkRequestGeneration) {
                     isLoadingFromNetwork = false;
@@ -572,9 +639,7 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
             }
             if (notifyFailure === true) showToast(getListRefreshFailureMessage(err, t), 'warning');
         }
-        if (searchKeyword && !allPostsData.some(post => _matchesSearch(post, searchKeyword))) {
-            currentPaginator?.load();
-        }
+        continueSearchPagination();
     };
     
     /** 对比帖子数据是否有变化 */
@@ -606,14 +671,18 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
     
     // 加载更多按钮
     loadMoreBtn.onclick = () => {
-        if (disposed) return;
+        if (disposed || !isReadCurrent()) return;
         currentPaginator?.load();
     };
     
     // 初始加载
     queueMicrotask(() => {
-        if (!disposed) loadPosts(1);
+        if (!disposed && canStartInitialRead()) loadPosts(1, false, false, { initial: true });
     });
+    const resumePendingSearch = () => {
+        if (searchPagePending) continueSearchPagination();
+    };
+    window.addEventListener("comfy-route-back", resumePendingSearch);
     
     // 🔧 组件生命周期清理方法
     container._cleanup = () => {
@@ -626,6 +695,7 @@ export function createPostsView(currentUser, keyword = "", { sort: initialSort =
         stopViewportAnimations(postsGrid);
         // 清理筛选事件监听器
         window.removeEventListener("comfy-posts-filter-change", handleFilterChange);
+        window.removeEventListener("comfy-route-back", resumePendingSearch);
         if (currentFilterHandler === handleFilterChange) currentFilterHandler = null;
         // 清理刷新事件监听器
         if (typeof refreshHandler !== 'undefined') {

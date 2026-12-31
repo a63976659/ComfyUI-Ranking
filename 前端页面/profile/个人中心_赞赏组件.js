@@ -1,5 +1,5 @@
 // 赞赏弹窗：原账号/父页面范围，新余额与提交锁；已提交POST不自动重放。
-import { api, captureRequestSession, requestCancelManager } from "../core/网络请求API.js";
+import { api, createTipRequestId, captureRequestSession, requestCancelManager } from "../core/网络请求API.js";
 import { API, CACHE, TIP_LEVELS } from "../core/全局配置.js";
 import { getUser, eventBus, EVENTS } from "../core/状态管理.js";
 import { createTaskViewScope, subscribeTaskSessionChanges } from "../task/任务视图生命周期.js";
@@ -62,7 +62,7 @@ export async function openTipModal(currentUser, targetUser, onSuccess, itemId = 
     try {
         const response = await api.getWallet(account, readOptions);
         if (!scope.isCurrent()) return;
-        if (response?.status !== "success" || !validBalance(response.balance)) throw new Error();
+        if (response?.status !== "success" || response.success === false || !validBalance(response.balance)) throw new Error();
         balance = response.balance;
     } catch (_) {
         if (scope.isCurrent()) showToast(t('common.error'), "error");
@@ -121,16 +121,26 @@ export async function openTipModal(currentUser, targetUser, onSuccess, itemId = 
         }
         submitted = true; submit.disabled = amountInput.disabled = anonymousInput.disabled = true;
         submit.textContent = t('common.processing'); container.setAttribute("aria-busy", "true");
+        const requestId = submit.dataset.requestId || (submit.dataset.requestId = createTipRequestId());
         let response;
         try {
-            response = await api.tipUser(account, target, amount, isAnonymous, itemId);
+            response = await api.tipUser(account, target, amount, isAnonymous, itemId, requestId);
             if (!scope.isCurrent()) return;
-            if (response?.status !== "success") throw new Error();
-        } catch (_) {
+            if (response?.status !== "success" || response.success === false) throw new Error();
+        } catch (error) {
             if (scope.isCurrent()) {
                 container.setAttribute("aria-busy", "false");
-                status.hidden = false; status.textContent = t('tip.unknown_result');
-                submit.textContent = t('tip.confirm');
+                status.hidden = false;
+                if (error?.status === 429) {
+                    submitted = false;
+                    submit.disabled = amountInput.disabled = anonymousInput.disabled = false;
+                    submit.textContent = t('tip.confirm');
+                    status.textContent = t(error?.code === 'request_body_busy' && error?.requestBodyRejected === true
+                        ? 'feedback.request_busy' : 'feedback.operation_rate_limited');
+                } else {
+                    status.textContent = t('tip.unknown_result');
+                    submit.textContent = t('tip.confirm');
+                }
             }
             return;
         }
@@ -139,7 +149,7 @@ export async function openTipModal(currentUser, targetUser, onSuccess, itemId = 
             try {
                 const wallet = await api.getWallet(account, readOptions);
                 if (!scope.isCurrent()) return;
-                if (wallet?.status === "success" && validBalance(wallet.balance)) freshBalance = wallet.balance;
+                if (wallet?.status === "success" && wallet.success !== false && validBalance(wallet.balance)) freshBalance = wallet.balance;
             } catch (_) { /* 资金已经提交，补充读取失败不改写成功。 */ }
         }
         if (!scope.isCurrent()) return;

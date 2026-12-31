@@ -169,16 +169,18 @@ export function createDisputeDetailView(disputeId, currentUser, onBack) {
         const submit = node('button', 'dispute-respond-btn primary', t('dispute.submit_response'));
         submit.type = 'submit';
         const uploaded = [];
-        let uploading = false, submitting = false;
+        let uploading = false, submitting = false, unconfirmed = false;
         const current = () => scope.isCurrent() && form.isConnected;
         scope.addCleanup(() => { uploaded.length = 0; textarea.value = ''; fileInput.value = ''; });
         const updateBusy = () => {
-            upload.disabled = uploading || submitting;
-            submit.disabled = uploading || submitting;
-            textarea.disabled = submitting;
+            const locked = uploading || submitting || unconfirmed;
+            upload.disabled = locked;
+            submit.disabled = locked;
+            textarea.disabled = locked;
             form.setAttribute('aria-busy', String(uploading || submitting));
-            submit.textContent = submitting ? t('common.submitting') : t('dispute.submit_response');
-            previews.querySelectorAll('button').forEach(button => { button.disabled = uploading || submitting; });
+            submit.textContent = submitting ? t('common.submitting')
+                : unconfirmed ? t('task.operation_pending') : t('dispute.submit_response');
+            previews.querySelectorAll('button').forEach(button => { button.disabled = locked; });
         };
         function renderPreviews() {
             previews.replaceChildren();
@@ -190,16 +192,16 @@ export function createDisputeDetailView(disputeId, currentUser, onBack) {
                 remove.type = 'button';
                 remove.setAttribute('aria-label', t('dispute.remove_evidence', { index: index + 1 }));
                 remove.onclick = () => {
-                    if (!current() || uploading || submitting || !remove.isConnected) return;
+                    if (!current() || uploading || submitting || unconfirmed || !remove.isConnected) return;
                     uploaded.splice(index, 1); renderPreviews(); upload.focus();
                 };
                 wrapper.append(image, remove); previews.append(wrapper);
             });
             updateBusy();
         }
-        upload.onclick = () => { if (current() && !uploading && !submitting) fileInput.click(); };
+        upload.onclick = () => { if (current() && !uploading && !submitting && !unconfirmed) fileInput.click(); };
         fileInput.onchange = async () => {
-            if (!current() || uploading || submitting) return;
+            if (!current() || uploading || submitting || unconfirmed) return;
             const files = Array.from(fileInput.files || []);
             fileInput.value = '';
             if (!files.length) return;
@@ -218,11 +220,21 @@ export function createDisputeDetailView(disputeId, currentUser, onBack) {
                         if (!current()) return;
                         const response = await api.uploadFile(processed, 'dispute');
                         if (!current()) return;
-                        const url = response?.status === 'success' ? disputeImageURL(response.url) : '';
+                        const url = response?.status === 'success' && response.success !== false ? disputeImageURL(response.url) : '';
                         if (!url) throw new Error('Invalid evidence upload');
                         uploaded.push(url); renderPreviews();
-                    } catch (_) {
+                    } catch (err) {
                         if (!current()) return;
+                        const requestBodyBusy = err?.status === 429
+                            && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
+                        if (requestBodyBusy) {
+                            showToast(t('feedback.request_busy'), 'error');
+                            break;
+                        }
+                        if (err?.status === 429) {
+                            showToast(t('publish.upload_rate_limited'), 'error');
+                            break;
+                        }
                         showToast(t('dispute.upload_failed'), 'error');
                     }
                 }
@@ -233,19 +245,25 @@ export function createDisputeDetailView(disputeId, currentUser, onBack) {
         };
         form.onsubmit = async event => {
             event.preventDefault();
-            if (!current() || uploading || submitting) return;
+            if (!current() || uploading || submitting || unconfirmed) return;
             const responseText = textarea.value.trim();
             if (!responseText) { showToast(t('dispute.please_enter_response'), 'warning'); textarea.focus(); return; }
             submitting = true; updateBusy();
             try {
                 const response = await api.respondDispute(dispute.id, responseText, [...uploaded]);
                 if (!current()) return;
-                if (response?.status !== 'success') throw new Error('Invalid response submission');
+                if (response?.status !== 'success' || response?.success === false) throw new Error('Invalid response submission');
                 showToast(t('dispute.response_submitted'), 'success');
                 await loadDisputeDetail();
                 if (scope.isCurrent()) back.focus();
-            } catch (_) {
-                if (current()) showToast(t('dispute.submit_failed'), 'error');
+            } catch (error) {
+                if (!current()) return;
+                const requestBodyBusy = error?.status === 429
+                    && error?.code === 'request_body_busy' && error?.requestBodyRejected === true;
+                const rejected = error?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(error?.status);
+                unconfirmed = !rejected;
+                showToast(t(requestBodyBusy ? 'feedback.request_busy'
+                    : unconfirmed ? 'task.operation_unconfirmed' : 'dispute.submit_failed'), unconfirmed ? 'warning' : 'error');
             } finally {
                 submitting = false;
                 if (current()) updateBusy();

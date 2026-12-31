@@ -124,7 +124,9 @@ function _generateAvatarHtml(avatar, name) {
 /**
  * 🧩 创建提示词视图
  */
-export function createPromptsView(currentUser, keyword = "", { sort: initialSort = "latest", type: initialType = "image", category: initialCategory = null, onFiltersChange, force: initialForce = false } = {}) {
+export function createPromptsView(currentUser, keyword = "", { sort: initialSort = "latest", type: initialType = "image", category: initialCategory = null, onFiltersChange, force: initialForce = false, isReadCurrent = () => true, captureReadCurrent = () => isReadCurrent } = {}) {
+    const initialReadCurrent = captureReadCurrent();
+    const canStartInitialRead = () => isReadCurrent() || initialReadCurrent();
     if (activeViewCleanup) activeViewCleanup();
 
     currentUserCache = currentUser;
@@ -177,6 +179,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
     let listViewGeneration = 0;
     let networkRequestGeneration = 0;
     let currentPaginator = null;
+    let searchPagePending = false;
     let disposed = false;
     let firstPageReady = false;
     let forceRefreshPending = initialForce === true;
@@ -189,6 +192,24 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
     const loadMoreWrapper = container.querySelector("#load-more-wrapper");
     const loadMoreBtn = container.querySelector("#btn-load-more");
     const categoryBar = container.querySelector("#prompt-category-bar");
+
+    const continueSearchPagination = () => {
+        if (disposed) return;
+        if (!searchKeyword || allPromptsData.some(prompt => _matchesSearch(prompt, searchKeyword))) {
+            searchPagePending = false;
+            return;
+        }
+        if (!isReadCurrent()) {
+            searchPagePending = true;
+            return;
+        }
+        if (isLoadingFromNetwork || !currentPaginator) {
+            searchPagePending = true;
+            return;
+        }
+        searchPagePending = false;
+        currentPaginator.load();
+    };
 
     // 获取缓存Key（包含模块/分类/排序参数）
     const getCacheKey = () => `${CACHE_KEY_PREFIX}_${currentType}_${currentCategory || 'all'}_${currentSort}`;
@@ -227,7 +248,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
         chip._categoryValue = value;
         chip.setAttribute("aria-pressed", String(active));
         chip.onclick = () => {
-            if (disposed || currentCategory === value) return;
+            if (disposed || !isReadCurrent() || currentCategory === value) return;
             currentCategory = value;
             notifyFilters();
             allPromptsData = [];
@@ -239,7 +260,11 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
 
     // 📥 后台同步分类（静默，不阻塞首屏；失败保留旧缓存）
     const syncCategoriesInBackground = createPromptCategorySync({
-        isCurrent: () => !disposed,
+        isCurrent: () => !disposed && isReadCurrent(),
+        captureCurrent: () => {
+            const readCurrent = captureReadCurrent();
+            return () => !disposed && readCurrent();
+        },
         getType: () => currentType,
         fetchCategories: type => api.getPromptCategories(type),
         save: (type, list) => {
@@ -255,8 +280,8 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
     // 立即渲染分类栏 + 立即加载列表，分类网络请求一律退到后台静默拉取，
     // 保证断网/云端不通时首屏与子界面切换与其他榜单一样秒开
     // （与插件榜/工作流/推荐榜/任务榜/讨论区的四态策略一致）
-    const loadCategoriesAndReload = () => {
-        if (disposed) return;
+    const loadCategoriesAndReload = ({ initial = false } = {}) => {
+        if (disposed || !(initial ? canStartInitialRead() : isReadCurrent())) return;
         let list = null;
         // 1. 优先内存缓存（同模块重复进入/切换）
         if (categoriesCache && categoriesCache.type === currentType) {
@@ -275,17 +300,25 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
             list = [];
         }
         renderCategoryBar(list);
-        loadPrompts(1);
+        loadPrompts(1, false, false, { initial });
         syncCategoriesInBackground();
     };
 
     // 🚀 自动分页加载回调
     const loadMorePrompts = async (page, pageSize, { isCurrent = () => true, reportFailure } = {}) => {
-        if (disposed || !isCurrent()) return [];
+        if (disposed || !isCurrent() || !isReadCurrent()) return [];
+        const readCurrent = captureReadCurrent();
         try {
             const readResponse = captureListRead(promptListCacheKey(currentType, currentCategory, currentSort));
-            const res = await api.getPrompts(currentType, currentCategory, page, pageSize, currentSort);
+            const res = await api.getPrompts(currentType, currentCategory, page, pageSize, currentSort, {
+                isResponseCurrent: () => !disposed && isCurrent() && readCurrent()
+            });
             if (disposed || !isCurrent()) return [];
+            if (!readCurrent()) {
+                currentPaginator?.invalidate();
+                continueSearchPagination();
+                return [];
+            }
             const responseData = readResponse(res);
             const prompts = responseData.data;
 
@@ -320,9 +353,21 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
             // 图片懒加载
             lazyLoadImages(promptsGrid);
 
-            return prompts;
+            const confirmedEnd = prompts.length < pageSize && Number.isSafeInteger(res.total)
+                && res.total >= (page - 1) * pageSize + prompts.length
+                && page * pageSize >= res.total;
+            if (confirmedEnd && searchKeyword && !allPromptsData.some(prompt => _matchesSearch(prompt, searchKeyword))) {
+                renderListSearchMessage(promptsGrid, t('pagination.search_empty'));
+            }
+            if (confirmedEnd) loadMoreWrapper.style.display = "none";
+            return confirmedEnd ? [] : prompts;
         } catch (err) {
             if (disposed || !isCurrent()) return [];
+            if (!readCurrent()) {
+                currentPaginator?.invalidate();
+                continueSearchPagination();
+                return [];
+            }
             console.error("分页加载提示词失败");
             promptsGrid.querySelector('.list-search-message')?.remove();
             reportFailure?.(err);
@@ -330,7 +375,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
         }
     };
 
-    // 🚀 启动自动分页
+    // 隐藏预加载也需保留分页器；实际加载由 canLoad 复核导航代次。
     const startAutoPagination = () => {
         if (disposed) return;
         if (currentPaginator) {
@@ -342,7 +387,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
         currentPaginator = createPaginationLoader({
             container: scrollContainer,
             focusContainer: promptsGrid,
-            canLoad: () => !disposed && firstPageReady && allPromptsData.length > 0 && !isLoadingFromNetwork,
+            canLoad: () => !disposed && isReadCurrent() && firstPageReady && allPromptsData.length > 0 && !isLoadingFromNetwork,
             loadMore: loadMorePrompts,
             pageSize: PAGE_SIZE,
             threshold: 200,
@@ -351,9 +396,6 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
         });
 
         currentPaginator.start();
-
-        // 隐藏原有加载更多按钮
-        loadMoreWrapper.style.display = "none";
     };
 
     // 🚀 重置分页器（切换模块/分类/排序时）
@@ -384,7 +426,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
 
     // 🎯 监听外部筛选变化事件（侧边栏排序下拉）
     const handleFilterChange = (e) => {
-        if (disposed) return;
+        if (disposed || !isReadCurrent()) return;
         const { sort } = e.detail;
         if (sort) {
             listViewGeneration++;
@@ -420,11 +462,11 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
 
     // 监听外部刷新事件（详情页互动后通知列表刷新）
     const refreshHandler = () => {
-        if (disposed) return;
+        if (disposed || !isReadCurrent()) return;
         listViewGeneration++;
-        if (allPromptsData.length > 0) {
-            const sorted = sortPromptsLocally(allPromptsData, currentSort);
-            renderPromptsFromCache(sorted, true);
+        if (currentPaginator?.isLoading) {
+            currentPaginator.stop();
+            currentPaginator.start();
         }
         silentRefresh();
     };
@@ -448,8 +490,9 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
         }
     };
 
-    const loadPrompts = async (page = 1, append = false, forceRequest = false) => {
-        if (disposed) return;
+    const loadPrompts = async (page = 1, append = false, forceRequest = false, { initial = false } = {}) => {
+        if (disposed || !(initial ? canStartInitialRead() : isReadCurrent())) return;
+        const readCurrent = captureReadCurrent();
         const forceRefresh = !append && page === 1 && (forceRefreshPending || forceRequest === true);
         if (forceRefresh) forceRefreshPending = false;
         if (!append && page === 1) firstPageReady = false;
@@ -467,11 +510,9 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
                 allPromptsData = proxyImages(cachedData);
                 renderPromptsFromCache(allPromptsData, true);
                 // 后台静默更新
-                silentRefresh(forceRefresh).finally(() => {
+                silentRefresh({ notifyFailure: forceRefresh, useBackgroundBudget: !forceRefresh }).finally(() => {
                     if (disposed || viewGeneration !== listViewGeneration) return;
-                    if (searchKeyword && !allPromptsData.some(prompt => _matchesSearch(prompt, searchKeyword))) {
-                        currentPaginator?.load();
-                    }
+                    continueSearchPagination();
                 });
                 return;
             }
@@ -486,7 +527,18 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
             requestGeneration = ++networkRequestGeneration;
             isLoadingFromNetwork = true;
             const readResponse = captureListRead(cacheKey);
-            const res = await api.getPrompts(requestedType, requestedCategory, page, PAGE_SIZE, requestedSort, ...(forceRefresh ? [{ noCache: true }] : []));
+            let requestOptions = null;
+            if (forceRefresh) requestOptions = { noCache: true };
+            else if (!append && page === 1) requestOptions = { cacheEmpty: false };
+            const res = await api.getPrompts(requestedType, requestedCategory, page, PAGE_SIZE, requestedSort, {
+                ...requestOptions,
+                isResponseCurrent: () => !disposed && readCurrent()
+            });
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration === networkRequestGeneration) {
                     isLoadingFromNetwork = false;
@@ -521,7 +573,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
                     renderListSearchMessage(promptsGrid, total > PAGE_SIZE ? t('pagination.searching') : t('pagination.search_empty'));
                     if (total > PAGE_SIZE) {
                         startAutoPagination();
-                        currentPaginator?.load();
+                        continueSearchPagination();
                     } else {
                         loadMoreWrapper.style.display = "none";
                     }
@@ -561,6 +613,11 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
 
         } catch (err) {
             if (disposed) return;
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration !== networkRequestGeneration) return;
                 isLoadingFromNetwork = false;
@@ -576,7 +633,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
                     firstPageReady = true;
                     allPromptsData = proxyImages(cachedData);
                     renderPromptsFromCache(allPromptsData);
-                    showToast(t('prompt.network_cache'), "warning");
+                    showToast(getListRefreshFailureMessage(err, t, 'feedback.load_failed_cached'), "warning");
                 } else {
                     renderListLoadError(promptsGrid, t('prompt.load_failed'), () => {
                         if (disposed || isLoadingFromNetwork || requestedType !== currentType || requestedCategory !== currentCategory || requestedSort !== currentSort) return;
@@ -600,7 +657,8 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
                 renderListSearchMessage(promptsGrid, t(prompts.length ? 'pagination.searching' : 'pagination.search_empty'));
                 if (prompts.length) startAutoPagination();
                 loadMoreWrapper.style.display = "none";
-                if (prompts.length && !deferSearchScan) currentPaginator?.load();
+                if (prompts.length && !deferSearchScan) continueSearchPagination();
+                else if (prompts.length && !isReadCurrent()) searchPagePending = true;
             } else {
                 promptsGrid.innerHTML = _renderEmptyState();
                 loadMoreWrapper.style.display = "none";
@@ -628,7 +686,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
         startAutoPagination();
 
         // 显示加载更多
-        if (firstPageReady && filteredPrompts.length > PAGE_SIZE) {
+        if (firstPageReady && (prompts.length >= PAGE_SIZE || filteredPrompts.length > PAGE_SIZE)) {
             loadMoreWrapper.style.display = "block";
         } else {
             loadMoreWrapper.style.display = "none";
@@ -637,8 +695,9 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
     };
 
     // 后台静默更新
-    const silentRefresh = async (notifyFailure = false) => {
-        if (disposed || isLoadingFromNetwork) return;
+    const silentRefresh = async ({ notifyFailure = false, useBackgroundBudget = true } = {}) => {
+        if (disposed || isLoadingFromNetwork || !isReadCurrent()) return;
+        const readCurrent = captureReadCurrent();
         const viewGeneration = listViewGeneration;
         const requestedType = currentType;
         const requestedCategory = currentCategory;
@@ -650,9 +709,18 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
             const readResponse = captureListRead(cacheKey);
             const res = await api.getPrompts(requestedType, requestedCategory, 1, PAGE_SIZE, requestedSort, {
                 noCache: true,
-                timeout: API.BACKGROUND_TIMEOUT,
-                retries: API.BACKGROUND_RETRIES
+                isResponseCurrent: () => !disposed && readCurrent(),
+                ...(useBackgroundBudget ? {
+                    timeout: API.BACKGROUND_TIMEOUT,
+                    retries: API.BACKGROUND_RETRIES
+                } : {})
             });
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                if (!disposed && isReadCurrent() && (!firstPageReady || viewGeneration !== listViewGeneration)) silentRefresh();
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration === networkRequestGeneration) {
                     isLoadingFromNetwork = false;
@@ -666,21 +734,33 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
 
             if (isEmptyListRefreshWithExistingData(prompts, allPromptsData)) {
                 console.warn(`🛡️ 提示词 ${requestedType}/${requestedSort} 后台返回空列表，保留当前数据与缓存`);
+                if (!firstPageReady && searchKeyword && !allPromptsData.some(prompt => _matchesSearch(prompt, searchKeyword))) {
+                    renderListSearchMessage(promptsGrid, t('pagination.search_empty'));
+                    loadMoreWrapper.style.display = "none";
+                    searchPagePending = false;
+                    return;
+                }
             } else {
                 // 更新缓存
                 responseData.write(getCacheTTL());
 
                 // 对比新旧数据，有变化时重新渲染
-                if (!firstPageReady || _promptsDataChanged(allPromptsData, prompts)) {
+                if (!firstPageReady || _promptsDataChanged(allPromptsData.slice(0, PAGE_SIZE), prompts)) {
                     firstPageReady = true;
                     console.log(`✅ 提示词 ${currentType}/${currentSort} 检测到新数据，执行静默更新`);
                     allPromptsData = proxyImages(prompts);
                     renderPromptsFromCache(allPromptsData);
                 } else {
-                    allPromptsData = proxyImages(prompts);
+                    allPromptsData = [...proxyImages(prompts), ...allPromptsData.slice(PAGE_SIZE)];
                 }
             }
         } catch (err) {
+            if (!readCurrent()) {
+                if (requestGeneration !== networkRequestGeneration) return;
+                isLoadingFromNetwork = false;
+                if (!disposed && isReadCurrent() && (!firstPageReady || viewGeneration !== listViewGeneration)) silentRefresh();
+                return;
+            }
             if (viewGeneration !== listViewGeneration || requestGeneration !== networkRequestGeneration) {
                 if (requestGeneration === networkRequestGeneration) {
                     isLoadingFromNetwork = false;
@@ -698,9 +778,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
             }
             if (notifyFailure === true) showToast(getListRefreshFailureMessage(err, t), 'warning');
         }
-        if (searchKeyword && !allPromptsData.some(prompt => _matchesSearch(prompt, searchKeyword))) {
-            currentPaginator?.load();
-        }
+        continueSearchPagination();
     };
 
     /** 对比提示词数据是否有变化 */
@@ -734,7 +812,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
     // 🎨 模块切换（图像/视频/音乐）
     container.querySelectorAll(".prompt-type-tab").forEach(btn => {
         btn.onclick = () => {
-            if (disposed || btn.dataset.type === currentType) return;
+            if (disposed || !isReadCurrent() || btn.dataset.type === currentType) return;
             currentType = btn.dataset.type;
             currentCategory = null;
             notifyFilters();
@@ -747,15 +825,19 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
 
     // 加载更多按钮
     loadMoreBtn.onclick = () => {
-        if (disposed) return;
+        if (disposed || !isReadCurrent()) return;
         currentPaginator?.load();
     };
 
     // 初始加载
     syncTypeTabState();
     queueMicrotask(() => {
-        if (!disposed) loadCategoriesAndReload();
+        if (!disposed && canStartInitialRead()) loadCategoriesAndReload({ initial: true });
     });
+    const resumePendingSearch = () => {
+        if (searchPagePending) continueSearchPagination();
+    };
+    window.addEventListener("comfy-route-back", resumePendingSearch);
 
     // 🔧 组件生命周期清理方法
     container._cleanup = () => {
@@ -771,6 +853,7 @@ export function createPromptsView(currentUser, keyword = "", { sort: initialSort
         if (currentFilterHandler === handleFilterChange) currentFilterHandler = null;
         // 清理刷新事件监听器
         window.removeEventListener("comfy-prompts-refresh", refreshHandler);
+        window.removeEventListener("comfy-route-back", resumePendingSearch);
         // 如果有分页器，停止它
         const stoppedPaginator = currentPaginator;
         currentPaginator = null;

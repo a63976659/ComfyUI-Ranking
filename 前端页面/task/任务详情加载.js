@@ -15,9 +15,9 @@ export async function loadTaskSnapshot({ taskId, readCached, fetchDetail, render
         }
         renderFresh(response.data);
         return "fresh";
-    } catch (_) {
+    } catch (error) {
         if (!isCurrent()) return "discarded";
-        onError(Boolean(cached));
+        onError(Boolean(cached), error);
         return cached ? "cached" : "failed";
     }
 }

@@ -11,7 +11,7 @@
 //   - 全局弹窗管理器.js (购买确认/打赏/删除弹窗)
 // ==========================================
 
-import { api, proxyImages, captureRequestSession, requestCancelManager } from "../core/网络请求API.js";
+import { api, createTipRequestId, proxyImages, captureRequestSession, requestCancelManager } from "../core/网络请求API.js";
 import { getPromptPriceState } from "./价格校验.js";
 import { showToast } from "../components/UI交互提示组件.js";
 import { getCoverSandboxHTML, setupImageSandboxEvents, cleanupImageSandbox } from "../components/图片沙盒组件.js";
@@ -19,7 +19,7 @@ import { getVideoPlayerHTML, setupVideoPlayerEvents, cleanupVideoPlayer } from "
 import { openOtherUserProfileModal } from "../profile/个人中心视图.js";
 import { t, tIfExists } from "../components/用户体验增强.js";
 import { getCachedProfile, getProfileWithSWR, normalizeProfileImageUrl, IS_WEB_MODE, API, CACHE } from "../core/全局配置.js";
-import { findInListCache } from "../components/性能优化工具.js";
+import { findInListCache, getListRefreshFailureMessage } from "../components/性能优化工具.js";
 import { globalModal } from "../components/全局弹窗管理器.js";
 import { recordView, handleToggleLike, handleToggleFavorite, renderTipBoardHTML as renderCommonTipBoardHTML, escapeHtml, formatTime } from "../components/互动工具函数.js";  // 🧹 P2归一：局部 formatTime 已移除
 
@@ -148,10 +148,12 @@ async function loadPromptDetail(container, promptId, currentUser) {
 
     let prompt = null;
     let fromCache = false;
+    let cacheFallbackError = null;
 
     try {
         const res = await api.getPromptDetail(promptId, viewContexts.get(container).readOptions);
         if (!isCurrent(container)) return;
+        if (res?.status !== "success" || res.success === false) throw new Error();
         prompt = res.data || res;
         if (!prompt || typeof prompt !== "object" || Array.isArray(prompt) || prompt.id !== promptId) prompt = null;
     } catch (err) {
@@ -162,6 +164,7 @@ async function loadPromptDetail(container, promptId, currentUser) {
             // 列表回退只恢复公开元信息，旧缓存也不得提供正文或拥有状态。
             prompt = { ...cached, prompt_text: null, owned: false, locked: true };
             fromCache = true;
+            cacheFallbackError = err;
         }
     }
 
@@ -381,7 +384,7 @@ async function loadPromptDetail(container, promptId, currentUser) {
         loadComments(contentArea, promptId, currentUser);
 
         if (fromCache) {
-            showToast(t('prompt.network_cache'), "warning");
+            showToast(getListRefreshFailureMessage(cacheFallbackError, t, 'feedback.load_failed_cached'), "warning");
         } else {
             // 👀 记录浏览量（fire-and-forget，不阻塞渲染）
             recordPromptView(contentArea, promptId);
@@ -529,7 +532,7 @@ async function showPurchaseConfirmDialog(contentArea, prompt, currentUser) {
         const detailRes = await api.getPromptDetail(prompt.id, readOptions);
         if (!current()) return;
         const latest = detailRes?.data;
-        if (detailRes?.status !== "success" || !latest || Array.isArray(latest) || latest.id !== prompt.id ||
+        if (detailRes?.status !== "success" || detailRes.success === false || !latest || Array.isArray(latest) || latest.id !== prompt.id ||
             typeof latest.owned !== "boolean" || !Number.isSafeInteger(latest.price) || latest.price < 0) throw new Error();
         if (latest.owned) {
             if (typeof latest.prompt_text !== "string") throw new Error();
@@ -553,7 +556,7 @@ async function showPurchaseConfirmDialog(contentArea, prompt, currentUser) {
         purchaseTitle = typeof latest.title === "string" ? latest.title : prompt.title;
         const walletRes = await api.getWallet(currentUser.account, readOptions);
         if (!current()) return;
-        if (walletRes?.status !== "success" || !Number.isSafeInteger(walletRes.balance) || walletRes.balance < 0) throw new Error();
+        if (walletRes?.status !== "success" || walletRes.success === false || !Number.isSafeInteger(walletRes.balance) || walletRes.balance < 0) throw new Error();
         balance = walletRes.balance;
     } catch (_) {
         if (current()) { globalModal.closeModal(modal); showToast(t('common.error'), "error"); }
@@ -586,7 +589,7 @@ async function showPurchaseConfirmDialog(contentArea, prompt, currentUser) {
         try {
             const res = await api.purchasePrompt(prompt.id, expectedPrice);
             if (!isCurrent(contentArea)) return;
-            if (res?.status !== "success" || typeof res.prompt_text !== "string") throw new Error();
+            if (res?.status !== "success" || res.success === false || typeof res.prompt_text !== "string") throw new Error();
             prompt.prompt_text = res.prompt_text;
             prompt.owned = true;
             prompt.price = expectedPrice;
@@ -596,7 +599,13 @@ async function showPurchaseConfirmDialog(contentArea, prompt, currentUser) {
         } catch (error) {
             // 请求可能已扣款；保持本视图购买锁，重新进入详情确认拥有状态。
             if (!isCurrent(contentArea)) return;
-            if (error?.code === "purchase_price_changed" || error?.code === "purchase_price_confirmation_required") {
+            if (error?.status === 429) {
+                submitted = false;
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = `💎 ${t('prompt.unlock', { price: expectedPrice })}`;
+                showToast(t(error?.code === 'request_body_busy' && error?.requestBodyRejected === true
+                            ? 'feedback.request_busy' : 'feedback.operation_rate_limited'), "warning");
+            } else if (error?.code === "purchase_price_changed" || error?.code === "purchase_price_confirmation_required") {
                 globalModal.closeModal(modal);
                 showToast(t('acquire.price_changed'), "warning");
             } else showToast(t('prompt.purchase_failed'), "error");
@@ -685,7 +694,7 @@ async function showTipDialog(prompt, currentUser, container) {
     try {
         const res = await api.getWallet(currentUser.account, { ...context.readOptions, componentId: walletComponentId });
         if (!current()) return;
-        if (res?.status !== "success" || !Number.isSafeInteger(res.balance) || res.balance < 0) throw new Error();
+        if (res?.status !== "success" || res.success === false || !Number.isSafeInteger(res.balance) || res.balance < 0) throw new Error();
         balance = res.balance;
     } catch (_) {
         if (current()) { globalModal.closeModal(modal); showToast(t('common.error'), "error"); }
@@ -723,16 +732,24 @@ async function showTipDialog(prompt, currentUser, container) {
             try {
                 submitted = true;
                 content.querySelectorAll(".tip-amount").forEach(button => { button.disabled = true; });
-                const res = await api.tipPrompt(prompt.id, amount, false);
+                const requestId = btn.dataset.requestId || (btn.dataset.requestId = createTipRequestId());
+                const res = await api.tipPrompt(prompt.id, amount, false, requestId);
                 if (!isCurrent(container)) return;
-                if (res?.status !== "success") throw new Error();
+                if (res?.status !== "success" || res.success === false) throw new Error();
                 context.tipPending = false;
                 showToast(t('prompt.tip_success', { amount }), "success");
                 globalModal.closeModal(modal);
                 // 刷新页面
                 loadPromptDetail(container.parentElement, prompt.id, currentUser);
             } catch (err) {
-                if (isCurrent(container)) showToast(t('prompt.tip_failed'), "error");
+                if (isCurrent(container)) {
+                    if (err?.status === 429) {
+                        submitted = false;
+                        content.querySelectorAll(".tip-amount").forEach(button => { button.disabled = false; });
+                        showToast(t(err?.code === 'request_body_busy' && err?.requestBodyRejected === true
+                            ? 'feedback.request_busy' : 'feedback.operation_rate_limited'), "warning");
+                    } else showToast(t('prompt.tip_failed'), "error");
+                }
             }
         };
     });
@@ -860,7 +877,9 @@ async function loadComments(container, promptId, currentUser) {
             }
             const rejected = isDefiniteCommentRejection(err);
             submission.phase = rejected ? "idle" : "unconfirmed";
-            showToast(t(rejected ? 'prompt.comment_failed' : 'social.comment_unconfirmed'), rejected ? "error" : "warning");
+            showToast(t(rejected && err?.status === 429
+                ? (err?.code === 'request_body_busy' && err?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                : (rejected ? 'prompt.comment_failed' : 'social.comment_unconfirmed')), rejected ? "error" : "warning");
         } finally {
             if (!submissionCurrent()) return;
             sendBtn.disabled = submission.phase !== "idle";
@@ -914,8 +933,9 @@ function showDeleteConfirmDialog(prompt, container) {
             confirmBtn.disabled = true;
             confirmBtn.textContent = t('common.deleting');
 
-            await api.deletePrompt(prompt.id);
+            const result = await api.deletePrompt(prompt.id);
             if (!isCurrent(container)) return;
+            if (result?.status !== 'success' || result.success === false) throw new Error();
             showToast(t('prompt.deleted'), "success");
             globalModal.closeModal(modal);
 
@@ -924,7 +944,9 @@ function showDeleteConfirmDialog(prompt, container) {
             window.dispatchEvent(new CustomEvent("comfy-route-back"));
         } catch (err) {
             if (!isCurrent(container)) return;
-            showToast(t('common.error'), "error");
+            showToast(t(err?.status === 429
+                ? (err?.code === 'request_body_busy' && err?.requestBodyRejected === true ? 'feedback.request_busy' : 'feedback.operation_rate_limited')
+                : 'common.error'), "error");
             submitted = false;
             const confirmBtn = content.querySelector("#delete-confirm");
             confirmBtn.disabled = false;

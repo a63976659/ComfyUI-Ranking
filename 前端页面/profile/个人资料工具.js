@@ -29,7 +29,7 @@ export function normalizeProfileData(value, account, own = false) {
 }
 
 export function normalizeWalletData(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || value.status !== 'success') return {};
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value.status !== 'success' || value.success === false) return {};
     return Object.fromEntries(WALLET_FIELDS.filter(key => Number.isSafeInteger(value[key]) && value[key] >= 0)
         .map(key => [key, value[key]]));
 }

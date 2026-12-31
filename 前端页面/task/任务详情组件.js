@@ -5,7 +5,7 @@
 // 功能：展示任务详情、申请接单、提交成果、验收等操作
 // ==========================================
 
-import { api, proxyImages, captureRequestSession, requestCancelManager } from "../core/网络请求API.js";
+import { api, createTipRequestId, proxyImages, captureRequestSession, requestCancelManager } from "../core/网络请求API.js";
 import { disputeImageURL } from "./申诉数据工具.js";
 import { hasAppliedToTask } from "./任务数据工具.js";
 import { loadTaskSnapshot } from "./任务详情加载.js";
@@ -14,7 +14,7 @@ import { createTaskViewScope, subscribeTaskSessionChanges } from "./任务视图
 import { showToast } from "../components/UI交互提示组件.js";
 import { t } from "../components/用户体验增强.js";
 import { API, CACHE, PLACEHOLDERS, TASK_LIMITS, getCachedProfile, getProfileWithSWR, normalizeProfileImageUrl, isAdmin, IS_WEB_MODE } from "../core/全局配置.js";
-import { removeCache, findInListCache, requireListResponseData } from "../components/性能优化工具.js";
+import { removeCache, findInListCache, requireListResponseData, getListRefreshFailureMessage } from "../components/性能优化工具.js";
 import { globalModal } from "../components/全局弹窗管理器.js";
 import { compressImageForUpload } from "../market/发布内容_提交引擎.js";
 import { getCoverSandboxHTML, setupImageSandboxEvents, cleanupImageSandbox } from "../components/图片沙盒组件.js";
@@ -140,9 +140,9 @@ async function loadTaskDetail(container, taskId, currentUser) {
             display(task, false);
             recordTaskView(contentEl, taskId, isCurrent);
         },
-        onError: cached => {
+        onError: (cached, error) => {
             if (cached) {
-                statusEl.textContent = t('task.cached_refresh_failed');
+                statusEl.textContent = getListRefreshFailureMessage(error, t, 'task.cached_refresh_failed');
             } else {
                 loadingEl.setAttribute("role", "alert");
                 loadingEl.textContent = t('common.load_failed');
@@ -448,7 +448,7 @@ ${escapeHtml(task.description)}</div>
 /**
  * 🔧 通用确认对话框工厂函数
  */
-function _showConfirmDialog({ scope, title, icon, message, description, confirmText, confirmStyle, loadingText, errorText, width, onConfirm, onSuccess, validateResult = result => result?.status === "success" }) {
+function _showConfirmDialog({ scope, title, icon, message, description, confirmText, confirmStyle, loadingText, errorText, width, onConfirm, onSuccess, validateResult = result => result?.status === "success" && result.success !== false }) {
     let phase = "idle";
     const content = document.createElement("div");
     content._cleanup = () => { phase = "closed"; };
@@ -487,9 +487,13 @@ function _showConfirmDialog({ scope, title, icon, message, description, confirmT
             await onSuccess(content);
         } catch (err) {
             if (!taskModalCurrent(content) || phase === "closed" || phase === "committed") return;
+            const requestBodyBusy = err?.status === 429
+                && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
             const rejected = (err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
             phase = rejected ? "idle" : "unconfirmed";
-            showToast(rejected ? errorText : t('task.operation_unconfirmed'), rejected ? "error" : "warning");
+            showToast(requestBodyBusy ? t('feedback.request_busy')
+                : err?.status === 429 ? t('feedback.operation_rate_limited')
+                : rejected ? errorText : t('task.operation_unconfirmed'), rejected ? "error" : "warning");
         } finally {
             if (!taskModalCurrent(content) || phase === "closed") return;
             content.removeAttribute("aria-busy");
@@ -552,16 +556,20 @@ function bindTaskTextSubmission({ content, taskId, input, button, confirmText, e
         try {
             const result = await submit(taskId, value);
             if (!taskModalCurrent(content) || phase === "closed") return;
-            if (result?.status !== "success") throw new Error("Unconfirmed task text submission");
+            if (result?.status !== "success" || result.success === false) throw new Error("Unconfirmed task text submission");
             phase = "committed";
             showToast(successText, "success");
             closeTaskModal(content);
             await onSuccess();
         } catch (err) {
             if (!taskModalCurrent(content) || phase === "closed" || phase === "committed") return;
+            const requestBodyBusy = err?.status === 429
+                && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
             const rejected = (err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
             phase = rejected ? "idle" : "unconfirmed";
-            showToast(rejected ? errorText : t('task.operation_unconfirmed'), rejected ? "error" : "warning");
+            showToast(requestBodyBusy ? t('feedback.request_busy')
+                : err?.status === 429 ? t('feedback.operation_rate_limited')
+                : rejected ? errorText : t('task.operation_unconfirmed'), rejected ? "error" : "warning");
         } finally {
             if (!taskModalCurrent(content) || phase === "closed") return;
             content.removeAttribute("aria-busy");
@@ -651,7 +659,7 @@ function showCancelTaskConfirmDialog(task) {
         loadingText: `⏳ ${t('common.cancelling')}...`,
         errorText: t('task.cancel_task_failed'),
         onConfirm: () => api.cancelTask(taskId),
-        validateResult: result => result?.status === "success" && Number.isSafeInteger(result.refunded_amount) && result.refunded_amount >= 0,
+        validateResult: result => result?.status === "success" && result.success !== false && Number.isSafeInteger(result.refunded_amount) && result.refunded_amount >= 0,
         onSuccess: async (content) => {
             showToast(t('task.task_cancelled'), "success");
             closeTaskModal(content);
@@ -757,16 +765,20 @@ function showDeleteCommentConfirmDialog(taskId, comment, container, currentUser)
         try {
             const result = await api.deleteComment(taskId, commentId);
             if (!taskModalCurrent(content) || phase === "closed") return;
-            if (result?.status !== "success") throw new Error("Unconfirmed task comment deletion");
+            if (result?.status !== "success" || result.success === false) throw new Error("Unconfirmed task comment deletion");
             phase = "committed";
             showToast(t('post.delete_comment_success'), "success");
             closeTaskModal(content);
             await loadTaskComments(container, taskId, currentUser);
         } catch (err) {
             if (!taskModalCurrent(content) || phase === "closed" || phase === "committed") return;
+            const requestBodyBusy = err?.status === 429
+                && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
             const rejected = (err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
             phase = rejected ? "idle" : "unconfirmed";
-            showToast(t(rejected ? 'post.delete_comment_failed' : 'task.comment_unconfirmed'), rejected ? "error" : "warning");
+            showToast(requestBodyBusy ? t('feedback.request_busy')
+                : err?.status === 429 ? t('feedback.operation_rate_limited')
+                : t(rejected ? 'post.delete_comment_failed' : 'task.comment_unconfirmed'), rejected ? "error" : "warning");
         } finally {
             if (!taskModalCurrent(content) || phase === "closed") return;
             content.removeAttribute("aria-busy");
@@ -972,7 +984,7 @@ function showSubmitDialog(task, currentUser) {
                 if (!taskModalCurrent(content) || phase === "closed") return;
                 const response = await api.uploadFile(processedFile, "task");
                 if (!taskModalCurrent(content) || phase === "closed") return;
-                if (response?.status !== "success" || typeof response.url !== "string" || !response.url.trim()) {
+                if (response?.status !== "success" || response.success === false || typeof response.url !== "string" || !response.url.trim()) {
                     throw new Error("Unconfirmed task image upload");
                 }
                 deliverables.push(response.url);
@@ -982,7 +994,7 @@ function showSubmitDialog(task, currentUser) {
             saveAttempted = true;
             const result = await api.submitTask(taskId, deliverables, note || null);
             if (!taskModalCurrent(content) || phase === "closed") return;
-            if (result?.status !== "success") throw new Error("Unconfirmed task delivery");
+            if (result?.status !== "success" || result.success === false) throw new Error("Unconfirmed task delivery");
             phase = "committed";
             showToast(t('task.submit_success_waiting'), "success");
             closeTaskModal(content);
@@ -990,9 +1002,15 @@ function showSubmitDialog(task, currentUser) {
             if (container && currentUser) await loadTaskDetail(container, taskId, currentUser);
         } catch (err) {
             if (!taskModalCurrent(content) || phase === "closed" || phase === "committed") return;
+            const requestBodyBusy = err?.status === 429
+                && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
+            const uploadRateLimited = !saveAttempted && err?.status === 429;
             const unknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
             phase = unknown ? "unconfirmed" : "idle";
-            showToast(t(unknown ? 'task.operation_unconfirmed' : (saveAttempted ? 'task.submit_failed' : 'task.upload_failed_retry')),
+            showToast(t(requestBodyBusy ? 'feedback.request_busy'
+                : uploadRateLimited ? 'publish.upload_rate_limited'
+                : unknown ? 'task.operation_unconfirmed'
+                : saveAttempted ? 'task.submit_failed' : 'task.upload_failed_retry'),
                 unknown ? "warning" : "error");
         } finally {
             if (!taskModalCurrent(content) || phase === "closed") return;
@@ -1089,17 +1107,28 @@ function showTaskTipDialog(task, currentUser, container) {
             amountButtons.forEach(button => { button.disabled = true; });
             content.setAttribute("aria-busy", "true");
             try {
-                const result = await api.tipTask(taskId, amount, false);
+                const requestId = btn.dataset.requestId || (btn.dataset.requestId = createTipRequestId());
+                const result = await api.tipTask(taskId, amount, false, requestId);
                 if (!taskModalCurrent(content) || phase === "closed") return;
-                if (result?.status !== "success") throw new Error("Unconfirmed task tip");
+                if (result?.status !== "success" || result.success === false) throw new Error("Unconfirmed task tip");
                 phase = "committed";
                 showToast(t('post.tip_success', { amount }), "success");
                 closeTaskModal(content);
                 await loadTaskDetail(container.closest("div"), taskId, currentUser);
-            } catch (_) {
+            } catch (error) {
                 if (!taskModalCurrent(content) || phase === "closed" || phase === "committed") return;
-                phase = "unconfirmed";
-                showToast(t('tip.unknown_result'), "warning");
+                const requestBodyBusy = error?.status === 429
+                    && error?.code === 'request_body_busy' && error?.requestBodyRejected === true;
+                if (requestBodyBusy) {
+                    phase = "idle";
+                    showToast(t('feedback.request_busy'), "warning");
+                } else if (error?.status === 429) {
+                    phase = "idle";
+                    showToast(t('feedback.operation_rate_limited'), "warning");
+                } else {
+                    phase = "unconfirmed";
+                    showToast(t('tip.unknown_result'), "warning");
+                }
             } finally {
                 if (!taskModalCurrent(content) || phase === "closed") return;
                 content.removeAttribute("aria-busy");
@@ -1268,7 +1297,7 @@ async function loadTaskComments(container, taskId, currentUser) {
             try {
                 const result = await api.addTaskComment(taskId, value);
                 if (!isCurrent()) return;
-                if (result?.status !== "success" || typeof result.data?.id !== "string" || !result.data.id.trim()
+                if (result?.status !== "success" || result.success === false || typeof result.data?.id !== "string" || !result.data.id.trim()
                     || result.data.author !== account || result.data.content !== value) throw new Error("Unconfirmed task comment");
                 state.phase = "committed";
                 commentInput.value = "";
@@ -1277,9 +1306,13 @@ async function loadTaskComments(container, taskId, currentUser) {
                 if (isCurrent()) state.phase = "idle";
             } catch (err) {
                 if (!isCurrent() || state.phase === "committed") return;
+                const requestBodyBusy = err?.status === 429
+                    && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
                 const rejected = (err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
                 state.phase = rejected ? "idle" : "unconfirmed";
-                showToast(t(rejected ? 'post.comment_failed' : 'task.comment_unconfirmed'), rejected ? "error" : "warning");
+                showToast(requestBodyBusy ? t('feedback.request_busy')
+                    : err?.status === 429 ? t('feedback.operation_rate_limited')
+                    : t(rejected ? 'post.comment_failed' : 'task.comment_unconfirmed'), rejected ? "error" : "warning");
             } finally {
                 if (!isCurrent()) return;
                 sendBtn.removeAttribute("aria-busy");
@@ -1365,7 +1398,7 @@ function showDeleteTaskConfirm(task, contentEl) {
         try {
             const result = await api.cancelTask(taskId);
             if (!taskModalCurrent(content) || phase === "closed") return;
-            if (result?.status !== "success" || !Number.isSafeInteger(result.refunded_amount) || result.refunded_amount < 0) {
+            if (result?.status !== "success" || result.success === false || !Number.isSafeInteger(result.refunded_amount) || result.refunded_amount < 0) {
                 throw new Error("Unconfirmed task cancellation");
             }
             phase = "committed";
@@ -1374,9 +1407,13 @@ function showDeleteTaskConfirm(task, contentEl) {
             window.dispatchEvent(new CustomEvent("comfy-route-back"));
         } catch (err) {
             if (!taskModalCurrent(content) || phase === "closed" || phase === "committed") return;
+            const requestBodyBusy = err?.status === 429
+                && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
             const rejected = (err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
             phase = rejected ? "idle" : "unconfirmed";
-            showToast(t(rejected ? 'task.delete_failed' : 'task.delete_unconfirmed'), rejected ? "error" : "warning");
+            showToast(requestBodyBusy ? t('feedback.request_busy')
+                : err?.status === 429 ? t('feedback.operation_rate_limited')
+                : t(rejected ? 'task.delete_failed' : 'task.delete_unconfirmed'), rejected ? "error" : "warning");
         } finally {
             if (!taskModalCurrent(content) || phase === "closed") return;
             content.removeAttribute("aria-busy");
@@ -1431,17 +1468,18 @@ function showDisputeDialog(task, currentUser) {
     const preview = content.querySelector("#evidence-preview");
     const evidenceFiles = [];
     const previewUrls = new Set();
-    let closed = false, submitting = false;
+    let closed = false, submitting = false, unconfirmed = false;
     const reasonInput = content.querySelector("#dispute-reason");
     const submitButton = content.querySelector("#btn-submit-dispute");
     const setSubmitting = active => {
         submitting = active;
+        const locked = active || unconfirmed;
         content.setAttribute("aria-busy", String(active));
-        reasonInput.readOnly = active;
-        uploadArea.disabled = active;
-        fileInput.disabled = active;
-        submitButton.disabled = active;
-        preview.querySelectorAll("button").forEach(button => { button.disabled = active; });
+        reasonInput.readOnly = locked;
+        uploadArea.disabled = locked;
+        fileInput.disabled = locked;
+        submitButton.disabled = locked;
+        preview.querySelectorAll("button").forEach(button => { button.disabled = locked; });
     };
     reasonInput.addEventListener("input", () => reasonInput.removeAttribute("aria-invalid"));
     const releasePreviews = () => {
@@ -1455,10 +1493,10 @@ function showDisputeDialog(task, currentUser) {
         evidenceFiles.length = 0;
     };
     
-    uploadArea.onclick = () => { if (!closed && !submitting && taskModalCurrent(content)) fileInput.click(); };
+    uploadArea.onclick = () => { if (!closed && !submitting && !unconfirmed && taskModalCurrent(content)) fileInput.click(); };
     
     fileInput.onchange = (e) => {
-        if (closed || submitting || !taskModalCurrent(content)) return;
+        if (closed || submitting || unconfirmed || !taskModalCurrent(content)) return;
         for (const file of e.target.files) {
             if (evidenceFiles.length >= 6) {
                 showToast(t('dispute.max_6_images'), "warning");
@@ -1486,7 +1524,7 @@ function showDisputeDialog(task, currentUser) {
         
         preview.querySelectorAll("button").forEach(btn => {
             btn.onclick = () => {
-                if (closed || submitting || !taskModalCurrent(content)) return;
+                if (closed || submitting || unconfirmed || !taskModalCurrent(content)) return;
                 evidenceFiles.splice(parseInt(btn.dataset.idx), 1);
                 renderPreview();
             };
@@ -1495,7 +1533,7 @@ function showDisputeDialog(task, currentUser) {
     
     // 提交申诉
     submitButton.onclick = async () => {
-        if (closed || submitting || !taskModalCurrent(content)) return;
+        if (closed || submitting || unconfirmed || !taskModalCurrent(content)) return;
         const reason = reasonInput.value.trim();
         if (!reason) {
             reasonInput.setAttribute("aria-invalid", "true");
@@ -1509,7 +1547,7 @@ function showDisputeDialog(task, currentUser) {
         const btn = submitButton;
         setSubmitting(true);
         btn.textContent = `•• ${t('common.submitting')}...`;
-        
+        let saveAttempted = false;
         try {
             // 上传证据图片
             const evidenceUrls = [];
@@ -1520,7 +1558,7 @@ function showDisputeDialog(task, currentUser) {
                 if (!taskModalCurrent(content)) return;
                 const res = await api.uploadFile(processedFile, "dispute");
                 if (!taskModalCurrent(content)) return;
-                const url = res?.status === "success" ? disputeImageURL(res.url) : "";
+                const url = res?.status === "success" && res.success !== false ? disputeImageURL(res.url) : "";
                 if (!url) throw new Error("Invalid evidence upload response");
                 evidenceUrls.push(url);
             }
@@ -1528,11 +1566,12 @@ function showDisputeDialog(task, currentUser) {
             // 提交申诉
             btn.textContent = `•• ${t('dispute.submitting')}...`;
             if (!taskModalCurrent(content)) return;
+            saveAttempted = true;
             const response = await api.disputeTask(task.id, reason, evidenceUrls);
             if (!taskModalCurrent(content)) return;
             
             const dispute = response?.data;
-            if (response?.status !== "success" || typeof dispute?.id !== "string" || !dispute.id.trim()
+            if (response?.status !== "success" || response?.success === false || typeof dispute?.id !== "string" || !dispute.id.trim()
                 || dispute.task_id !== task.id || dispute.initiator !== currentUser?.account) {
                 throw new Error("Invalid task dispute response");
             }
@@ -1546,8 +1585,15 @@ function showDisputeDialog(task, currentUser) {
             }
         } catch (err) {
             if (!taskModalCurrent(content)) return;
-            showToast(t('dispute.submit_failed'), "error");
-            btn.textContent = t('dispute.submit');
+            const requestBodyBusy = err?.status === 429
+                && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
+            const rejected = err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status);
+            unconfirmed = saveAttempted && !rejected;
+            const uploadRateLimited = !saveAttempted && err?.status === 429;
+            showToast(t(requestBodyBusy ? 'feedback.request_busy'
+                : uploadRateLimited ? 'publish.upload_rate_limited'
+                : unconfirmed ? 'task.operation_unconfirmed' : 'dispute.submit_failed'), unconfirmed ? "warning" : "error");
+            btn.textContent = t(unconfirmed ? 'task.operation_pending' : 'dispute.submit');
         } finally {
             if (!closed && taskModalCurrent(content)) setSubmitting(false);
         }
