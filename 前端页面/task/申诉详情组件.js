@@ -227,6 +227,11 @@ export function createDisputeDetailView(disputeId, currentUser, onBack) {
                         if (!current()) return;
                         const requestBodyBusy = err?.status === 429
                             && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
+                        if (err?.noFallback === true) {
+                            unconfirmed = true;
+                            showToast(t('task.operation_unconfirmed'), 'warning');
+                            break;
+                        }
                         if (requestBodyBusy) {
                             showToast(t('feedback.request_busy'), 'error');
                             break;

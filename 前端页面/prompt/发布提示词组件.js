@@ -191,7 +191,7 @@ function updateCoverMark(previewContainer) {
             if (!coverLabel) {
                 const label = document.createElement('span');
                 label.className = 'cover-label';
-                
+
                 label.textContent = t('post.cover');
                 wrapper.appendChild(label);
             }
@@ -1740,7 +1740,7 @@ export function createPublishPromptView(currentUser, editPromptData = null) {
             if (!saveAttempted && err?.status === 429) {
                 showToast(t('publish.upload_rate_limited'), 'error');
             } else {
-                outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
+                outcomeUnknown = (saveAttempted || err?.noFallback === true) && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
                 showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : 'prompt.publish_failed'),
                     outcomeUnknown ? 'warning' : 'error');
             }

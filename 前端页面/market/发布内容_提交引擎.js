@@ -107,7 +107,7 @@ export async function uploadFile(file, file_type, options = {}) {
         let fileToUpload = file;
         
         // 拦截点：如果是头像，就在纯内存中先进行裁剪、缩放、压缩
-        if (file_type === "avatar" && file.type && file.type.startsWith("image/")) {
+        if (file_type === "avatar") {
             feedback(`🖼️ ${t('publish.processing_avatar')}`);
             fileToUpload = await processAvatar(file);
         }
@@ -315,7 +315,7 @@ export async function handlePublishSubmit(params) {
             return;
         }
         const rejected = (err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
-        outcomeUnknown = saveAttempted && !rejected;
+        outcomeUnknown = (saveAttempted || err?.noFallback === true) && !rejected;
         if (outcomeUnknown) {
             showToast(t('publish.save_unconfirmed'), "warning");
             submitBtn.disabled = true;

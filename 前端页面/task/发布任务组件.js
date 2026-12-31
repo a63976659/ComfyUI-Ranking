@@ -236,6 +236,7 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
     
     // 返回按钮
     let leaving = false;
+    const imageValidations = new Set();
     const backButton = container.querySelector('#btn-back');
     backButton.onclick = async () => {
         if (!scope.isCurrent() || leaving) return;
@@ -247,7 +248,7 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
             const hasChanges = !!(
                 container.querySelector('#task-title')?.value?.trim() ||
                 container.querySelector('#task-description')?.value?.trim() ||
-                container.querySelector('#image-preview')?.children?.length > 0 || readers.size > 0 ||
+                container.querySelector('#image-preview')?.children?.length > 0 || readers.size > 0 || imageValidations.size > 0 ||
                 container.querySelector('#ref-link')?.value?.trim()
             );
             if (hasChanges) {
@@ -329,7 +330,7 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
         for (const timer of readTimers.values()) clearTimeout(timer);
         readTimers.clear();
         for (const reader of readers) { try { reader.abort(); } catch {} }
-        readers.clear(); selectedImages = [];
+        readers.clear(); imageValidations.clear(); selectedImages = [];
         imagePreview.innerHTML = '';
         container.querySelectorAll('input, textarea, select').forEach(input => {
             input.value = ''; input.disabled = true;
@@ -343,7 +344,7 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
     
     btnAddImage.onclick = () => {
         if (!scope.isCurrent() || submitting) return;
-        if (selectedImages.length + readers.size >= TASK_LIMITS.MAX_REFERENCE_IMAGES) {
+        if (selectedImages.length + readers.size + imageValidations.size >= TASK_LIMITS.MAX_REFERENCE_IMAGES) {
             showToast(t('task.max_9_images'), "warning");
             return;
         }
@@ -353,7 +354,8 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
     const addReferenceFiles = async (files) => {
         if (!scope.isCurrent() || submitting) return;
         for (const file of Array.from(files || [])) {
-            if (selectedImages.length + readers.size >= TASK_LIMITS.MAX_REFERENCE_IMAGES) {
+            if (!scope.isCurrent() || submitting) return;
+            if (selectedImages.length + readers.size + imageValidations.size >= TASK_LIMITS.MAX_REFERENCE_IMAGES) {
                 showToast(t('task.max_9_images'), 'warning'); break;
             }
             if (!Number.isSafeInteger(file?.size) || file.size <= 0 || file.size > IMAGE_PROCESS.MAX_INPUT_BYTES) {
@@ -362,10 +364,13 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
             }
             let candidate = file;
             if (typeof file.type !== 'string' || !file.type.startsWith('image/')) {
+                const validation = {};
+                imageValidations.add(validation);
                 try {
-                    const detected = await validateImageFile(file);
+                    const detected = await validateImageFile(file, { signal: scope.confirmationSignal });
                     candidate = new File([file], file.name || 'image', { type: detected.type });
                 } catch { continue; }
+                finally { imageValidations.delete(validation); }
                 if (!scope.isCurrent() || submitting) return;
             }
             const reader = new FileReader();
@@ -471,7 +476,7 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
     // 发布/保存按钮
     publishBtn.onclick = async () => {
         if (!scope.isCurrent() || leaving || submitting) return;
-        if (readers.size > 0) { showToast(t('task.images_reading'), 'warning'); return; }
+        if (readers.size > 0 || imageValidations.size > 0) { showToast(t('task.images_reading'), 'warning'); return; }
         fieldErrors.clearAll();
         const title = titleInput.value.trim();
         const description = descInput.value.trim();
@@ -572,7 +577,7 @@ export function createPublishTaskView(currentUser, editTaskData = null) {
             if (!saveAttempted && err?.status === 429) {
                 showToast(t('publish.upload_rate_limited'), 'error');
             } else {
-                outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
+                outcomeUnknown = (saveAttempted || err?.noFallback === true) && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
                 showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : (isEditMode ? 'task.edit_failed' : 'task.publish_failed')),
                     outcomeUnknown ? 'warning' : 'error');
             }

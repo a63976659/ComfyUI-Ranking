@@ -1007,7 +1007,7 @@ function showSubmitDialog(task, currentUser) {
             const requestBodyBusy = err?.status === 429
                 && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
             const uploadRateLimited = !saveAttempted && err?.status === 429;
-            const unknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
+            const unknown = (saveAttempted || err?.noFallback === true) && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
             phase = unknown ? "unconfirmed" : "idle";
             showToast(t(requestBodyBusy ? 'feedback.request_busy'
                 : uploadRateLimited ? 'publish.upload_rate_limited'
@@ -1590,7 +1590,7 @@ function showDisputeDialog(task, currentUser) {
             const requestBodyBusy = err?.status === 429
                 && err?.code === 'request_body_busy' && err?.requestBodyRejected === true;
             const rejected = err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status);
-            unconfirmed = saveAttempted && !rejected;
+            unconfirmed = (saveAttempted || err?.noFallback === true) && !rejected;
             const uploadRateLimited = !saveAttempted && err?.status === 429;
             showToast(t(requestBodyBusy ? 'feedback.request_busy'
                 : uploadRateLimited ? 'publish.upload_rate_limited'

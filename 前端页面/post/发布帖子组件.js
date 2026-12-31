@@ -75,7 +75,7 @@ function updateCoverMark(previewContainer) {
             if (!coverLabel) {
                 const label = document.createElement('span');
                 label.className = 'cover-label';
-                
+
                 label.textContent = t('post.cover');
                 wrapper.appendChild(label);
             }
@@ -110,7 +110,7 @@ function setupImageDragSort(previewContainer, fileArray, options = {}) {
 
     wrappers.forEach(wrapper => {
         wrapper.draggable = true;
-        
+
 
         // 绑定删除按钮（如果尚未绑定）
         const removeBtn = wrapper.querySelector('button[data-action="remove"]');
@@ -180,13 +180,13 @@ function setupImageDragSort(previewContainer, fileArray, options = {}) {
             // 在当前目标左侧显示绿色竖线指示插入位置
             wrapper.style.borderLeft = '3px solid var(--rk-success, #4caf50)';
             wrapper.style.paddingLeft = '5px';
-            
+
         };
 
         wrapper.ondragleave = () => {
             wrapper.style.borderLeft = '';
             wrapper.style.paddingLeft = '';
-            
+
         };
 
         wrapper.ondrop = (e) => {
@@ -246,7 +246,7 @@ function _clearDragIndicators(wrappers) {
     wrappers.forEach(w => {
         w.style.borderLeft = '';
         w.style.paddingLeft = '';
-        
+
     });
 }
 
@@ -1366,7 +1366,7 @@ export function createPublishPostView(currentUser, editPostData = null) {
                 if (!saveAttempted && err?.status === 429) {
                     showToast(t('publish.upload_rate_limited'), 'error');
                 } else {
-                    outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
+                    outcomeUnknown = (saveAttempted || err?.noFallback === true) && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
                     showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : (isEditMode ? 'post.edit_failed' : 'post.publish_failed')),
                         outcomeUnknown ? 'warning' : 'error');
                 }
@@ -1473,7 +1473,7 @@ export function createPublishPostView(currentUser, editPostData = null) {
             if (!saveAttempted && err?.status === 429) {
                 showToast(t('publish.upload_rate_limited'), 'error');
             } else {
-                outcomeUnknown = saveAttempted && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
+                outcomeUnknown = (saveAttempted || err?.noFallback === true) && !(err?.requestBodyRejected === true || [400, 401, 403, 404, 409, 422, 429].includes(err?.status));
                 showToast(t(outcomeUnknown ? 'publish.save_unconfirmed' : (isEditMode ? 'post.edit_failed' : 'post.publish_failed')),
                     outcomeUnknown ? 'warning' : 'error');
             }

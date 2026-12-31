@@ -193,7 +193,7 @@ export function createItemCard(itemData, currentUser = null, contextType = null)
         _loadAuthorProfile(itemData.author, {
             onName: (name) => { nameDOM.textContent = name; }
         });
-    
+
         nameDOM.onclick = (e) => { e.stopPropagation(); openOtherUserProfileModal(itemData.author, currentUser); };
 
         // 原创内容标识
@@ -371,26 +371,26 @@ export function createItemCard(itemData, currentUser = null, contextType = null)
 
         commentsContainer = document.createElement("div");
         commentsContainer.className = "resource-detail__comments";
-    
+
         detailView.appendChild(commentsContainer);
 
         if (currentUser && currentUser.account === itemData.author) {
             const authorActionArea = document.createElement("div");
             authorActionArea.className = "resource-detail__manage";
-        
+
             authorActionArea.innerHTML = `
                 <div class="resource-detail__manage-title">👑 ${t('market.creator_manage')}</div>
                 ${IS_WEB_MODE ? '' : `<button type="button" id="btn-edit-item" class="resource-detail__button resource-detail__button--primary">✏️ ${t('market.edit_content')}</button>`}
                 <button type="button" id="btn-del-item" class="resource-detail__button resource-detail__button--danger">🗑️ ${t('market.delete_permanently')}</button>
             `;
-        
+
             // 📱 Web 模式不渲染编辑按钮，此处需空值保护
             const btnEditItem = authorActionArea.querySelector("#btn-edit-item");
             if (btnEditItem) btnEditItem.onclick = (e) => {
                 e.stopPropagation();
                 window.dispatchEvent(new CustomEvent("comfy-route-edit-publish", { detail: { itemData, currentUser } }));
             };
-        
+
             authorActionArea.querySelector("#btn-del-item").onclick = async (e) => {
                 e.stopPropagation();
                 await showResourceDeleteDialog({ itemData, currentUser, isCurrent: () => card.isConnected,
