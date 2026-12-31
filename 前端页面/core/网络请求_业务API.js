@@ -142,10 +142,15 @@ async function uploadFileChunked(file, fileType, timeout, uploadRequestId) {
         complete = await request("/api/upload/complete", { method: "POST", timeout, retries: 0,
             headers: { "Idempotency-Key": uploadRequestId }, body: { upload_id: uploadId } });
     } catch (error) {
-        if (uploadFallbackable(error)) return null;
+        if (error?.status === 404 || error?.status === 405) return null;
+        if (error && typeof error === 'object') error.noFallback = true;
         throw error;
     }
-    if (!uploadResponseOk(complete)) throw new Error('Upload complete failed');
+    if (!uploadResponseOk(complete)) {
+        const error = new Error('Upload complete failed');
+        error.noFallback = true;
+        throw error;
+    }
     return { status: "success", url: complete.url };
 }
 
@@ -225,7 +230,7 @@ const api = {
             const chunked = await uploadFileChunked(file, fileType, timeout, uploadRequestId);
             if (chunked) return chunked;
         } catch (error) {
-            if (error && (error.isCancelled || UPLOAD_PROPAGATED_STATUS.has(error.status))) throw error;
+            if (error && (error.isCancelled || error.noFallback || UPLOAD_PROPAGATED_STATUS.has(error.status))) throw error;
         }
         const formData = new FormData();
         formData.append("file", file);
@@ -313,7 +318,7 @@ const api = {
         }
         return request("/api/wallet/tip", { 
             method: "POST", 
-            body: { sender_account: senderAccount, target_account: targetAccount, amount: amount, is_anonymous: isAnonymous, item_id: itemId, request_id: requestId } 
+            body: { sender_account: senderAccount, target_account: targetAccount, amount: amount, is_anonymous: isAnonymous, item_id: itemId, request_id: requestId }
         }); 
     }, 
     async purchaseItem(account, itemId, expectedPrice) {
@@ -353,17 +358,17 @@ const api = {
     async togglePostFavorite(postId) { 
         return request(`/api/posts/${postId}/favorite`, { method: "POST" }); 
     },
-    async tipPost(postId, amount, isAnon = false, requestId = createTipRequestId()) { 
-        return request(`/api/posts/${postId}/tip?amount=${amount}&is_anon=${isAnon}&request_id=${encodeURIComponent(requestId)}`, { method: "POST" }); 
+    async tipPost(postId, amount, isAnon = false, requestId = createTipRequestId()) {
+        return request(`/api/posts/${postId}/tip?amount=${amount}&is_anon=${isAnon}&request_id=${encodeURIComponent(requestId)}`, { method: "POST" });
     },
     async getPostComments(postId, options = {}) {
         return request(`/api/posts/${postId}/comments`, options);
     },
-    async addPostComment(postId, content, parentId = null, replyToUser = null) { 
+    async addPostComment(postId, content, parentId = null, replyToUser = null) {
         let url = `/api/posts/${postId}/comments?content=${encodeURIComponent(content)}`;
         if (parentId) url += `&parent_id=${encodeURIComponent(parentId)}`;
         if (replyToUser) url += `&reply_to_user=${encodeURIComponent(replyToUser)}`;
-        return request(url, { method: "POST" }); 
+        return request(url, { method: "POST" });
     },
     async getMyPosts() {
         return request("/api/my-posts");

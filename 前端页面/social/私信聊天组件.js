@@ -44,9 +44,11 @@ const formatRelativeTime = (timestamp) => {
 // 会话列表只显示到日期，避免挤占名称空间
 const formatListTime = (timestamp) => {
     if (!timestamp) return '';
-    const diff = Date.now() - _normalizeTs(timestamp);
+    const normalized = _normalizeTs(timestamp);
+    if (!Number.isFinite(normalized) || normalized <= 0) return '';
+    const diff = Date.now() - normalized;
     if (diff < 7 * 86400000) return formatRelativeTime(timestamp);
-    const date = new Date(_normalizeTs(timestamp));
+    const date = new Date(normalized);
     return `${date.getMonth() + 1}${t('chat.date_month')}${date.getDate()}${t('chat.date_day')}`;
 };
 // 🚀 P1-5: 超过5分钟则显示时间分隔符

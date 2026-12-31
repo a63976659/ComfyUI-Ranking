@@ -278,7 +278,7 @@ export function createPaginationLoader(options) {
     retryButton.textContent = translate("common.retry");
     retryIndicator.append(retryMessage, retryButton);
     retryIndicator.style.display = "none";
-    
+
     const moveIndicatorsToEnd = () => {
         const parent = loadingIndicator.parentNode;
         if (!parent || endIndicator.parentNode !== parent || retryIndicator.parentNode !== parent) return;

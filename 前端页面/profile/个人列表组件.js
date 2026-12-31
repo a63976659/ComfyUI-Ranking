@@ -950,7 +950,7 @@ function createTransactionCard(tx) {
     
     // 资源标题（如果有）
     const itemTitle = tx.item_title && tx.tx_type !== 'TIP_IN' && tx.tx_type !== 'TIP_OUT' 
-        ? `<span class="profile-transaction-card__item">- ${escapeHtml(tx.item_title)}</span>` 
+        ? `<span class="profile-transaction-card__item">- ${escapeHtml(tx.item_title)}</span>`
         : '';
     
     // 实到金额（仅提现类型）

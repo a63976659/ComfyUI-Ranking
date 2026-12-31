@@ -117,7 +117,7 @@ export function renderTipLevelHTML(amount, compact = false) {
     }
     
     return parts.length > 0 
-        ? `<span class="tip-level tip-level--full">${parts.join(' ')}</span>` 
+        ? `<span class="tip-level tip-level--full">${parts.join(' ')}</span>`
         : `<span class="tip-level tip-level--fallback">⭐</span>`;
 }
 
@@ -165,7 +165,7 @@ export function renderTipBoardItemHTML(tipData, rank, size = 'normal') {
     
     const rankClass = rank < 3 ? ['gold', 'silver', 'bronze'][rank] : 'default';
     const sizeClass = size === 'small' || size === 'large' ? size : 'normal';
-    
+
     // 等级图标
     const levelHtml = renderTipLevelHTML(amount, true);
     
